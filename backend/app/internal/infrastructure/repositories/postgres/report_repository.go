@@ -4,11 +4,13 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"time"
 
 	"github.com/google/uuid"
 	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgxpool"
 	"github.com/logicbuilders/flood-evacuation-backend/internal/domain"
+	"github.com/logicbuilders/flood-evacuation-backend/internal/infrastructure/repositories"
 )
 
 // PostgresReportRepository implements repositories.ReportRepository
@@ -35,7 +37,7 @@ func (r *PostgresReportRepository) Save(report *domain.HazardReport) error {
 		report.ReporterID,
 		report.ReportType,
 		report.ValidationStatus,
-		report.Location.Lng, // lng first — matches ST_MakePoint(lng, lat) convention used in database.sql
+		report.Location.Lng, // lng first — matches ST_MakePoint(lng, lat) convention used in the migrations
 		report.Location.Lat,
 		report.Severity,
 		report.Description,
@@ -87,21 +89,50 @@ func (r *PostgresReportRepository) GetActive() ([]*domain.HazardReport, error) {
 	return queryReports(r.pool, query)
 }
 
-// UpdateStatus updates a report's validation status (e.g. approve/reject).
-func (r *PostgresReportRepository) UpdateStatus(id uuid.UUID, status domain.ValidationStatus) error {
+// transition atomically moves a report from one status to another. The status
+// check is part of the UPDATE, so two admins acting at once can't both succeed.
+// When nothing is updated it tells "no such report" (ErrNotFound) apart from
+// "wrong state" (ErrConflict).
+func (r *PostgresReportRepository) transition(id uuid.UUID, from, to domain.ValidationStatus, expiresAt *time.Time) error {
 	query := `
 		UPDATE flood_system.hazard_reports
-		SET status = $1
-		WHERE report_id = $2
+		SET status = $1, expires_at = COALESCE($2, expires_at), reviewed_at = NOW()
+		WHERE report_id = $3 AND status = $4
 	`
-	tag, err := r.pool.Exec(context.Background(), query, status, id)
+	tag, err := r.pool.Exec(context.Background(), query, to, expiresAt, id, from)
 	if err != nil {
 		return fmt.Errorf("failed to update report status: %w", err)
 	}
-	if tag.RowsAffected() == 0 {
-		return errors.New("report not found")
+	if tag.RowsAffected() > 0 {
+		return nil
 	}
-	return nil
+
+	var current string
+	err = r.pool.QueryRow(context.Background(),
+		`SELECT status::text FROM flood_system.hazard_reports WHERE report_id = $1`, id).Scan(&current)
+	if errors.Is(err, pgx.ErrNoRows) {
+		return fmt.Errorf("report %s: %w", id, repositories.ErrNotFound)
+	}
+	if err != nil {
+		return fmt.Errorf("failed to read report status: %w", err)
+	}
+	return fmt.Errorf("report is %s, expected %s: %w", current, from, repositories.ErrConflict)
+}
+
+// Approve moves a PENDING report to APPROVED and restarts its TTL from now, so
+// a report approved hours after submission is not already expired.
+func (r *PostgresReportRepository) Approve(id uuid.UUID, expiresAt time.Time) error {
+	return r.transition(id, domain.StatusPending, domain.StatusApproved, &expiresAt)
+}
+
+// Reject moves a PENDING report to REJECTED.
+func (r *PostgresReportRepository) Reject(id uuid.UUID) error {
+	return r.transition(id, domain.StatusPending, domain.StatusRejected, nil)
+}
+
+// Archive retires an APPROVED report before it expires.
+func (r *PostgresReportRepository) Archive(id uuid.UUID) error {
+	return r.transition(id, domain.StatusApproved, domain.StatusArchived, nil)
 }
 
 // --- helpers ---
@@ -128,7 +159,7 @@ func scanReport(row rowScanner) (*domain.HazardReport, error) {
 	)
 	if err != nil {
 		if errors.Is(err, pgx.ErrNoRows) {
-			return nil, errors.New("report not found")
+			return nil, fmt.Errorf("report: %w", repositories.ErrNotFound)
 		}
 		return nil, fmt.Errorf("failed to scan hazard report: %w", err)
 	}

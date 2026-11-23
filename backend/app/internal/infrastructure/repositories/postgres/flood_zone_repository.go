@@ -5,11 +5,13 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"log"
 
 	"github.com/google/uuid"
 	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgxpool"
 	"github.com/logicbuilders/flood-evacuation-backend/internal/domain"
+	"github.com/logicbuilders/flood-evacuation-backend/internal/infrastructure/repositories"
 )
 
 // PostgresFloodZoneRepository implements repositories.FloodDataSource using the
@@ -58,7 +60,9 @@ func (r *PostgresFloodZoneRepository) GetFloodZones(region domain.GeoPolygon) ([
 
 		boundary, err := parseGeoJSONPolygon(geoJSON)
 		if err != nil {
-			return nil, fmt.Errorf("failed to parse zone %s boundary: %w", zone.ID, err)
+			// One malformed zone must not hide every other active zone.
+			log.Printf("[floodzones] skipping zone %s with unreadable boundary: %v", zone.ID, err)
+			continue
 		}
 		zone.Boundary = boundary
 
@@ -71,23 +75,33 @@ func (r *PostgresFloodZoneRepository) GetFloodZones(region domain.GeoPolygon) ([
 }
 
 // DeactivateZone marks a flood zone inactive (soft delete) so it stops
-// appearing in GetFloodZones/the active_flood_zones view, returning its
-// boundary so callers can revert any roads auto-blocked because of it.
-func (r *PostgresFloodZoneRepository) DeactivateZone(id uuid.UUID) (domain.GeoPolygon, error) {
-	query := `
-		UPDATE flood_system.flood_risk_zones SET is_active = FALSE
-		WHERE zone_id = $1
-		RETURNING ST_AsGeoJSON(geometry)
-	`
-	var geoJSON string
-	err := r.pool.QueryRow(context.Background(), query, id).Scan(&geoJSON)
+// appearing in GetFloodZones/the active_flood_zones view. Roads that were closed
+// because of it are reopened by RoadRepository.RecomputeConditions, which looks
+// at every remaining hazard source.
+func (r *PostgresFloodZoneRepository) DeactivateZone(id uuid.UUID) error {
+	tag, err := r.pool.Exec(context.Background(),
+		`UPDATE flood_system.flood_risk_zones SET is_active = FALSE WHERE zone_id = $1`, id)
 	if err != nil {
-		if err == pgx.ErrNoRows {
-			return domain.GeoPolygon{}, errors.New("flood zone not found")
-		}
-		return domain.GeoPolygon{}, fmt.Errorf("failed to deactivate flood zone: %w", err)
+		return fmt.Errorf("failed to deactivate flood zone: %w", err)
 	}
-	return parseGeoJSONPolygon(geoJSON)
+	if tag.RowsAffected() == 0 {
+		return fmt.Errorf("flood zone %s: %w", id, repositories.ErrNotFound)
+	}
+	return nil
+}
+
+// UpdateZoneSeverity changes an active zone's severity in place. It reports
+// whether the severity actually changed.
+func (r *PostgresFloodZoneRepository) UpdateZoneSeverity(id uuid.UUID, severity domain.FloodSeverity) (bool, error) {
+	tag, err := r.pool.Exec(context.Background(), `
+		UPDATE flood_system.flood_risk_zones
+		SET severity = $1
+		WHERE zone_id = $2 AND is_active = TRUE AND severity IS DISTINCT FROM $1
+	`, string(severity), id)
+	if err != nil {
+		return false, fmt.Errorf("failed to update flood zone severity: %w", err)
+	}
+	return tag.RowsAffected() > 0, nil
 }
 
 // CreateZone inserts a flood warning as a circular zone (ST_Buffer on
@@ -133,14 +147,15 @@ func (r *PostgresFloodZoneRepository) FindActiveZoneByGauge(gaugeID string) (uui
 	query := `
 		SELECT zone_id FROM flood_system.flood_risk_zones
 		WHERE gauge_id = $1 AND is_active = TRUE
+		  AND (expires_at IS NULL OR expires_at > NOW())
 		ORDER BY updated_at DESC
 		LIMIT 1
 	`
 	var id uuid.UUID
 	err := r.pool.QueryRow(context.Background(), query, gaugeID).Scan(&id)
 	if err != nil {
-		if err == pgx.ErrNoRows {
-			return uuid.Nil, fmt.Errorf("no active zone for gauge: %s", gaugeID)
+		if errors.Is(err, pgx.ErrNoRows) {
+			return uuid.Nil, fmt.Errorf("no active zone for gauge %s: %w", gaugeID, repositories.ErrNotFound)
 		}
 		return uuid.Nil, fmt.Errorf("failed to find zone for gauge: %w", err)
 	}
@@ -160,8 +175,8 @@ func (r *PostgresFloodZoneRepository) GetFloodStatus(gaugeID string) (*domain.Fl
 	var lat, lng float64
 	err := r.pool.QueryRow(context.Background(), query, gaugeID).Scan(&severity, &lat, &lng)
 	if err != nil {
-		if err == pgx.ErrNoRows {
-			return nil, fmt.Errorf("no active flood status for gauge: %s", gaugeID)
+		if errors.Is(err, pgx.ErrNoRows) {
+			return nil, fmt.Errorf("no active flood status for gauge %s: %w", gaugeID, repositories.ErrNotFound)
 		}
 		return nil, fmt.Errorf("failed to fetch flood status: %w", err)
 	}

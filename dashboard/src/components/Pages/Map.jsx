@@ -5,7 +5,6 @@ import { Card } from '../UI/Card';
 import { Button } from '../UI/Button';
 import { useToast } from '../../context/ToastContext';
 import { useAuth } from '../../context/AuthContext';
-import { BASE_URL } from '../../config';
 import styles from './Map.module.css';
 
 // Matches the --crit/--warn/--watch/--safe design tokens in index.css —
@@ -35,7 +34,7 @@ const DEFAULT_ZOOM = 8;
 
 export const FloodMap = () => {
   const { showToast } = useToast();
-  const { token } = useAuth();
+  const { api } = useAuth();
   const mapContainer = useRef(null);
   const mapRef = useRef(null);
   const layerGroupRef = useRef(null);
@@ -123,20 +122,13 @@ export const FloodMap = () => {
   const loadLiveData = async (cancelledAtStart) => {
     setLoading(true);
     try {
-      const [zonesRes, reportsRes, damsRes] = await Promise.all([
-        fetch(`${BASE_URL}/api/v1/flood-zones`),
-        fetch(`${BASE_URL}/api/v1/reports/active`),
-        fetch(`${BASE_URL}/api/v1/dams`),
+      const [zones, reports, dams] = await Promise.all([
+        api.getFloodZones(),
+        api.getActiveReports(),
+        api.getDams(),
       ]);
-      const zonesJson = await zonesRes.json();
-      const reportsJson = await reportsRes.json();
-      const damsJson = await damsRes.json();
 
       if (cancelledAtStart || !mapRef.current || !layerGroupRef.current) return;
-
-      const zones = zonesJson.success ? zonesJson.data?.zones || [] : [];
-      const reports = reportsJson.success ? reportsJson.data?.reports || [] : [];
-      const dams = damsJson.success ? damsJson.data?.dams || [] : [];
 
       layerGroupRef.current.clearLayers();
       const bounds = L.latLngBounds([]);
@@ -214,45 +206,41 @@ export const FloodMap = () => {
 
   const handleRemoveZone = async (zoneId, layer) => {
     try {
-      const res = await fetch(`${BASE_URL}/api/v1/admin/flood-zones/${zoneId}/deactivate`, {
-        method: 'PATCH',
-        headers: { Authorization: `Bearer ${token}` },
-      });
-      const json = await res.json();
-      if (!res.ok) throw new Error('request failed');
+      const result = await api.deactivateFloodZone(zoneId);
       layerGroupRef.current?.removeLayer(layer);
       setCounts((c) => ({ ...c, zones: Math.max(0, c.zones - 1) }));
-      showToast(`Flood zone removed — ${json.data?.roads_reopened ?? 0} road(s) reopened`, 'var(--safe)');
-    } catch {
-      showToast('Failed to remove flood zone', 'var(--crit)');
+      showToast(
+        result?.roads_pending
+          ? 'Flood zone removed — roads will reopen within a minute'
+          : `Flood zone removed — ${result?.roads_reopened ?? 0} road(s) reopened`,
+        'var(--safe)',
+      );
+    } catch (err) {
+      if (err.status !== 401) showToast(err.message || 'Failed to remove flood zone', 'var(--crit)');
     }
   };
 
   const handleRemoveReport = async (reportId, layer) => {
     try {
-      const res = await fetch(`${BASE_URL}/api/v1/admin/reports/${reportId}/reject`, {
-        method: 'PATCH',
-        headers: { Authorization: `Bearer ${token}` },
-      });
-      if (!res.ok) throw new Error('request failed');
+      // Reports on this map are approved, so they are retired (archived), not rejected.
+      await api.archiveReport(reportId);
       layerGroupRef.current?.removeLayer(layer);
       setCounts((c) => ({ ...c, reports: Math.max(0, c.reports - 1) }));
       showToast('Report removed from map', 'var(--safe)');
-    } catch {
-      showToast('Failed to remove report', 'var(--crit)');
+    } catch (err) {
+      if (err.status !== 401) showToast(err.message || 'Failed to remove report', 'var(--crit)');
     }
   };
 
   const handleSetDamAlert = async (damId, radiusKm) => {
     try {
-      const res = await fetch(`${BASE_URL}/api/v1/admin/dams/${damId}/alert`, {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${token}` },
-        body: JSON.stringify({ radius_km: radiusKm }),
-      });
-      const json = await res.json();
-      if (!res.ok || !json.success) throw new Error(json.error || 'request failed');
-      showToast(`Downstream risk marked — ${json.data.roads_blocked} road(s) blocked`, 'var(--crit)');
+      const result = await api.setDamAlert(damId, radiusKm);
+      showToast(
+        result.roads_pending
+          ? 'Downstream risk marked — road closures will apply within a minute'
+          : `Downstream risk marked — ${result.roads_blocked ?? 0} road(s) blocked`,
+        'var(--crit)',
+      );
       loadLiveData(false);
     } catch (err) {
       showToast(err.message || 'Failed to mark downstream risk', 'var(--crit)');
@@ -261,13 +249,13 @@ export const FloodMap = () => {
 
   const handleClearDamAlert = async (damId) => {
     try {
-      const res = await fetch(`${BASE_URL}/api/v1/admin/dams/${damId}/alert`, {
-        method: 'DELETE',
-        headers: { Authorization: `Bearer ${token}` },
-      });
-      const json = await res.json();
-      if (!res.ok || !json.success) throw new Error(json.error || 'request failed');
-      showToast(`Alert cleared — ${json.data.roads_reopened} road(s) reopened`, 'var(--safe)');
+      const result = await api.clearDamAlert(damId);
+      showToast(
+        result.roads_pending
+          ? 'Alert cleared — roads will reopen within a minute'
+          : `Alert cleared — ${result.roads_reopened ?? 0} road(s) reopened`,
+        'var(--safe)',
+      );
       loadLiveData(false);
     } catch (err) {
       showToast(err.message || 'Failed to clear downstream risk', 'var(--crit)');
@@ -293,21 +281,20 @@ export const FloodMap = () => {
     if (!pendingCenter) return showToast('Click the map to place the zone center first', 'var(--warn)');
     setCreatingZone(true);
     try {
-      const res = await fetch(`${BASE_URL}/api/v1/admin/flood-zones`, {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${token}` },
-        body: JSON.stringify({
-          zone_name: zoneName || 'Manually Entered Zone',
-          severity: zoneSeverity,
-          latitude: pendingCenter.lat,
-          longitude: pendingCenter.lng,
-          radius_km: Number(zoneRadius),
-        }),
+      const result = await api.createFloodZone({
+        zone_name: zoneName || 'Manually Entered Zone',
+        severity: zoneSeverity,
+        latitude: pendingCenter.lat,
+        longitude: pendingCenter.lng,
+        radius_km: Number(zoneRadius),
       });
-      const json = await res.json();
-      if (!res.ok || !json.success) throw new Error(json.error || 'Failed to create zone');
 
-      showToast(`Flood zone created — ${json.data.roads_blocked} road(s) blocked`, 'var(--crit)');
+      showToast(
+        result.roads_pending
+          ? 'Flood zone created — road closures will apply within a minute'
+          : `Flood zone created — ${result.roads_blocked ?? 0} road(s) changed`,
+        'var(--crit)',
+      );
       cancelPlacingZone();
       loadLiveData(false);
     } catch (err) {

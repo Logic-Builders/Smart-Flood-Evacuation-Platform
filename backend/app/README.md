@@ -1,114 +1,112 @@
 # Flood Evacuation Backend
 
-Smart Flood Evacuation Routing Platform — Backend Service  
-**Stack:** Go · PostgreSQL · PostGIS · Docker
+Go API for the Smart Flood Evacuation Platform. **Stack:** Go, Gin, PostgreSQL + PostGIS.
 
----
+## What it does
 
-## Project Structure
+- Finds the cheapest road route between two points (A\* over the imported OpenStreetMap network), avoiding
+  closed roads and penalising risky ones.
+- Keeps hazard state: admin flood zones, dam downstream alerts and approved citizen reports.
+- Serves the clients (mobile app, web app, admin dashboard) over a JSON REST API.
+
+## Layout
 
 ```
-flood-evacuation-backend/
-│
-├── cmd/
-│   └── api/                    # Application entry point (main.go)
-│
-├── config/                     # Config loading (env vars, yaml)
-│
-├── internal/                   # Private application code
-│   ├── domain/                 # Core entities & business rules
-│   │   ├── user.go             # User, PublicUser, Admin, RescueTeam
-│   │   ├── hazard_report.go    # HazardReport + TTL logic
-│   │   ├── road_segment.go     # RoadSegment + risk weight
-│   │   ├── flood_risk_zone.go  # FloodRiskZone spatial entity
-│   │   ├── evacuation_route.go # EvacuationRoute aggregate
-│   │   ├── dam_station.go      # DamStation entity
-│   │   └── weather_data.go     # WeatherData value object
-│   │
-│   ├── application/            # Use cases / service layer
-│   │   ├── routing/            # Safe route calculation
-│   │   │   └── routing_service.go
-│   │   ├── reports/            # Hazard report submission & verification
-│   │   │   └── report_service.go
-│   │   ├── prediction/         # Flood prediction & risk computation
-│   │   │   └── prediction_service.go
-│   │   └── alerts/             # Alert broadcasting
-│   │       └── alert_service.go
-│   │
-│   ├── infrastructure/         # External systems & DB
-│   │   ├── database/           # DB connection, migrations runner
-│   │   │   └── postgres.go
-│   │   ├── repositories/       # Concrete DB implementations
-│   │   │   ├── road_repository.go
-│   │   │   ├── report_repository.go
-│   │   │   ├── flood_zone_repository.go
-│   │   │   └── user_repository.go
-│   │   └── external/           # Adapters for external APIs
-│   │       ├── meteorology_adapter.go
-│   │       └── irrigation_adapter.go
-│   │
-│   └── interfaces/             # HTTP layer
-│       ├── http/
-│       │   ├── handlers/       # One handler per domain area
-│       │   │   ├── route_handler.go
-│       │   │   ├── report_handler.go
-│       │   │   ├── admin_handler.go
-│       │   │   └── alert_handler.go
-│       │   └── middleware/     # Auth, logging, rate-limit
-│       │       ├── auth.go
-│       │       └── logger.go
-│       └── dto/                # Request/Response structs
-│           ├── route_dto.go
-│           └── report_dto.go
-│
-├── pkg/                        # Reusable utilities (safe to import anywhere)
-│   ├── graph/                  # Graph model + Dijkstra/A* algorithm
-│   │   ├── graph.go
-│   │   └── dijkstra.go
-│   ├── geo/                    # GeoPoint, Polygon helpers
-│   │   └── geo.go
-│   └── ttl/                    # TTL validation logic
-│       └── ttl.go
-│
-├── migrations/                 # SQL migration files (numbered)
-│   ├── 001_init_schema.sql
-│   ├── 002_spatial_indexes.sql
-│   └── 003_seed_data.sql
-│
-├── scripts/                    # Dev helper scripts
-│   └── seed.sh
-│
-├── docker-compose.yml          # Postgres + PostGIS + App
-├── Dockerfile
-├── go.mod
-└── .env.example
+cmd/api/                  entry point: wiring, routes, server, `api migrate`
+config/                   environment-based configuration and validation
+database/                 schema: numbered SQL migrations (embedded) + the runner
+  migrations/             0001_baseline.sql, 0002_road_network.sql, ...
+  seeds/demo.sql          optional demo data (never applied automatically)
+  reset.sql               DESTRUCTIVE: wipe the schema
+internal/
+  domain/                 entities: RoadSegment, FloodZone, Dam, HazardReport, ...
+  application/            services
+    routing/              cached road network, risk weights, route search
+    floodzones/ dams/     hazard sources; both re-derive road conditions
+    reports/              submit / approve / reject / archive workflow
+    weather/ floodhub/    weather entries; optional Google Flood Hub poller
+  infrastructure/         PostGIS repositories, external adapters
+  interfaces/             HTTP handlers, middleware (auth, CORS, limits), DTOs
+pkg/                      graph (A* / Dijkstra), geo, jwt
 ```
 
----
+## Run
 
-## Architecture Layers
+```bash
+# database + schema + roads (from the repository root)
+docker compose up -d db migrate roads-import
 
-| Layer | Package | Responsibility |
+# the API (development mode allows the built-in dev login admin / admin123)
+cd backend/app
+APP_ENV=development go run ./cmd/api
+```
+
+Check `http://localhost:8080/health`: it reports the database and how many road segments are loaded.
+
+## Configuration (environment variables)
+
+| Variable | Default | Meaning |
 |---|---|---|
-| Domain | `internal/domain` | Entities, business rules, no external deps |
-| Application | `internal/application` | Use cases, orchestrates domain objects |
-| Infrastructure | `internal/infrastructure` | DB, external APIs, concrete implementations |
-| Interface | `internal/interfaces` | HTTP handlers, DTOs, middleware |
-| Utilities | `pkg/` | Graph, geo math, TTL — framework-free |
+| `APP_ENV` | `production` | `development` allows the built-in dev secrets; anything else is strict |
+| `DATABASE_URL` | local Postgres | connection string |
+| `JWT_SECRET` | dev default | required (32+ chars, not a placeholder) outside development |
+| `ADMIN_USERNAME` / `ADMIN_PASSWORD` | `admin` / dev default | the single admin account |
+| `CORS_ORIGIN` | `*` | one origin, a comma-separated list, or `*` |
+| `PORT` | `8080` | listen port |
+| `AUTO_MIGRATE` | `true` | apply pending migrations at start |
+| `ROUTE_MAX_SNAP_KM` | `3` | farthest a point may be from a road before it is rejected as outside the covered area |
+| `ROUTE_SPEED_KMH` | `30` | speed used for the estimated travel time |
+| `TRUSTED_PROXIES` | loopback + private ranges | proxies whose `X-Forwarded-For` is trusted for rate limiting |
+| `GOOGLE_FLOOD_HUB_API_KEY` | empty | enables the (untested) Flood Hub poller |
 
----
+## Database migrations
 
-## Key API Endpoints (planned)
+The schema is owned by `database/migrations/`. The API applies pending migrations at start, or run
+`api migrate` (docker compose has a `migrate` service) to apply them and exit.
 
-| Method | Path | Description |
+- Add a change as the **next numbered file** (`0003_add_something.sql`). Numbers start at 0001 and have no gaps.
+- **Never edit a migration that has been released.** The runner stores a checksum of every applied file and
+  refuses to start if one changed.
+- A database created before migrations existed is adopted at version 1 without re-running it, then brought up
+  to date. Take a backup before running against a database you care about.
+- Migrations never drop data. `database/reset.sql` is the separate, explicit way to start over.
+
+## Routing in one paragraph
+
+A road costs `length_km x (1 + flood_risk + 4 x hazard)`, times 5 when its condition is HIGH_RISK. Because every
+factor is at least 1, the cost is never below the straight-line distance, which keeps the A\* heuristic
+admissible, so the route found is the cheapest one. Blocked roads are skipped; if that leaves no route (for
+example the person is inside a closed area) the search is repeated allowing closed roads at a heavy penalty and
+the response is flagged `crosses_blocked`. Road conditions are always derived from every active flood zone and
+dam alert together, so clearing one hazard never reopens a road another still closes; a background pass runs
+every minute so expired zones reopen their roads.
+
+## API
+
+| Method | Path | Notes |
 |---|---|---|
-| `POST` | `/api/v1/route` | Request safe evacuation route |
-| `POST` | `/api/v1/reports` | Submit flood/hazard report |
-| `GET` | `/api/v1/reports` | List reports (admin) |
-| `PATCH` | `/api/v1/reports/:id/verify` | Approve/reject report (admin) |
-| `GET` | `/api/v1/risk-zones` | Get active flood risk zones |
-| `POST` | `/api/v1/admin/flag-area` | Manually flag flood area (admin) |
-| `POST` | `/api/v1/alerts` | Broadcast alert to a region (admin) |
+| GET | `/health` | database and road-network status |
+| POST | `/auth/login` | admin login, returns `{token, role}` |
+| POST / GET | `/api/v1/route` | body `{start_lat,start_lng,end_lat,end_lng}` (GET: query parameters or `start`/`goal` node ids) |
+| GET | `/api/v1/network` | roads for map display (one entry per road, with its condition) |
+| GET | `/api/v1/flood-zones`, `/dams`, `/weather` | public data |
+| POST | `/api/v1/reports` | submit a hazard report (rate limited) |
+| GET | `/api/v1/reports/active` | approved, unexpired reports |
+| GET | `/api/v1/admin/reports/pending` | admin |
+| PATCH | `/api/v1/admin/reports/:id/approve`, `/reject`, `/archive` | admin |
+| POST / PATCH | `/api/v1/admin/flood-zones`, `/flood-zones/:id/deactivate` | admin |
+| POST / PATCH | `/api/v1/admin/dams`, `/dams/:id` | admin |
+| POST / DELETE | `/api/v1/admin/dams/:id/alert` | admin |
+| POST | `/api/v1/admin/weather` | admin |
 
----
+Responses use `{"success": true, "data": ...}` or `{"success": false, "error": "..."}`.
 
+## Tests
+
+```bash
+go test ./...                       # unit tests (no database needed)
+
+# database-backed tests (need a PostGIS server; see the comments at the top of each file)
+FLOOD_TEST_DATABASE_URL=... go test -tags realdb -run RealNetwork -v ./internal/application/routing/
+FLOOD_TEST_ADMIN_URL=...    go test -tags realdb -v ./database/
+```

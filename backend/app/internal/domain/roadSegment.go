@@ -14,6 +14,7 @@ type RoadSegment struct {
 	ID          uuid.UUID
 	StartNodeID uuid.UUID
 	EndNodeID   uuid.UUID
+	// Distance is the real road length in km.
 	Distance    float64
 	Condition   RoadCondition
 	FloodRisk   float64
@@ -21,16 +22,11 @@ type RoadSegment struct {
 	IsOneWay    bool
 	StartPoint  GeoPoint
 	EndPoint    GeoPoint
+	// Geometry is the road's polyline from start to end (may be empty, in which
+	// case callers fall back to the straight line StartPoint -> EndPoint).
+	Geometry []GeoPoint
 }
 
 func (r *RoadSegment) IsPassable() bool {
 	return r.Condition != ConditionBlocked
-}
-
-// FinalWeight = α(Distance) + β(FloodRisk) + γ(HazardScore)
-func (r *RoadSegment) ComputeWeight(alpha, beta, gamma float64) float64 {
-	if !r.IsPassable() {
-		return 999999999
-	}
-	return alpha*r.Distance + beta*r.FloodRisk + gamma*r.HazardScore
 }

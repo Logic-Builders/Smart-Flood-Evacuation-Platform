@@ -63,7 +63,9 @@ const MapPickerModal: React.FC<MapPickerModalProps> = ({
           `https://nominatim.openstreetmap.org/search?format=json&q=${encodeURIComponent(text)}&countrycodes=lk&limit=5`,
           { headers: { 'User-Agent': 'FloodEvacApp/1.0' } }
         );
-        setSuggestions(await r.json());
+        if (!r.ok) return;
+        const data = await r.json();
+        if (Array.isArray(data)) setSuggestions(data);
       } catch {}
     }, 300);
   }, []);

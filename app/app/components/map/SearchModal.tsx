@@ -42,8 +42,9 @@ const SearchModal = React.memo(({
           `https://nominatim.openstreetmap.org/search?format=json&q=${encodeURIComponent(text)}&countrycodes=lk&limit=6`,
           { headers: { 'User-Agent': 'FloodEvacApp/1.0' } }
         );
+        if (!r.ok) return;
         const data = await r.json();
-        setSuggestions(data.map((s: any) => ({ ...s, _field: field })));
+        if (Array.isArray(data)) setSuggestions(data.map((s: any) => ({ ...s, _field: field })));
       } catch {}
     }, 300);
   }, []);

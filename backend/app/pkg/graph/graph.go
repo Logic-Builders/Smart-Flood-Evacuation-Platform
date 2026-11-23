@@ -6,9 +6,18 @@ type Node struct {
 	Lng float64
 }
 
+// Edge is a directed connection between two nodes.
+//
+// Weight is the base traversal cost. For A* to return the cheapest route the
+// cost of an edge must never be smaller than the straight-line (haversine)
+// distance in km between its end points, because the heuristic is that distance.
+// Callers that add risk penalties must therefore only ever scale the cost up.
 type Edge struct {
-	To     string
-	Weight float64
+	To      string
+	Weight  float64 // base cost (>= haversine km between the end points)
+	Dist    float64 // real road length in km, used for reporting only
+	Ref     int     // caller-defined reference (e.g. index of the road segment)
+	Blocked bool    // impassable under the default weight function
 }
 
 type Graph struct {

@@ -3,7 +3,6 @@ import { Card } from '../UI/Card';
 import { Button } from '../UI/Button';
 import { useToast } from '../../context/ToastContext';
 import { useAuth } from '../../context/AuthContext';
-import { BASE_URL } from '../../config';
 import styles from './Weather.module.css';
 
 const RISK_LABELS = ['Low', 'Medium', 'High', 'Critical'];
@@ -16,7 +15,7 @@ const SOURCES = ['MeteoGroup Sri Lanka', 'DMC', 'Local Authority', 'CEB Hydro'];
 
 export const Weather = () => {
   const { showToast } = useToast();
-  const { token } = useAuth();
+  const { api } = useAuth();
   const [weatherList, setWeatherList] = useState([]);
   const [loading, setLoading] = useState(true);
   const [submitting, setSubmitting] = useState(false);
@@ -30,9 +29,7 @@ export const Weather = () => {
   const loadReadings = useCallback(async () => {
     setLoading(true);
     try {
-      const res = await fetch(`${BASE_URL}/api/v1/weather`);
-      const json = await res.json();
-      if (json.success) setWeatherList(json.data?.readings || []);
+      setWeatherList(await api.getWeather());
     } catch {
       showToast('Failed to load weather data', 'var(--crit)');
     } finally {
@@ -47,19 +44,13 @@ export const Weather = () => {
     if (!rainfall) return showToast('Enter a rainfall value', 'var(--warn)');
     setSubmitting(true);
     try {
-      const res = await fetch(`${BASE_URL}/api/v1/admin/weather`, {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${token}` },
-        body: JSON.stringify({
-          source,
-          district,
-          rainfall_mm: parseFloat(rainfall),
-          risk_level: RISK_TO_SEVERITY[risk],
-          notes,
-        }),
+      await api.recordWeather({
+        source,
+        district,
+        rainfall_mm: parseFloat(rainfall),
+        risk_level: RISK_TO_SEVERITY[risk],
+        notes,
       });
-      const json = await res.json();
-      if (!res.ok || !json.success) throw new Error(json.error || 'Submission failed');
 
       showToast('Weather data recorded', 'var(--safe)');
       setRainfall(''); setNotes(''); setRisk('Low');

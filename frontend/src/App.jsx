@@ -4,6 +4,7 @@ import 'leaflet/dist/leaflet.css';
 import {
   getNetwork, getRoute, getActiveReports, submitReport,
   login, getPendingReports, approveReport, rejectReport,
+  setUnauthorizedHandler, setAdminToken, errorMessage, isTokenValid,
 } from './api';
 
 const CENTER = [7.297, 81.672];
@@ -26,14 +27,11 @@ function FloodMap({ network, routeCoords, start, end, activeReports, pickMode, o
 
   useEffect(() => {
     if (!mapRef.current || mapInstance.current) return;
-    mapInstance.current = L.map(mapRef.current).setView(CENTER, 13);
+    // There are thousands of road segments; the canvas renderer keeps panning smooth.
+    mapInstance.current = L.map(mapRef.current, { preferCanvas: true }).setView(CENTER, 13);
     L.tileLayer('https://{s}.tile.openstreetmap.org/{z}/{x}/{y}.png', {
       attribution: '&copy; OpenStreetMap',
     }).addTo(mapInstance.current);
-
-    mapInstance.current.on('click', (e) => {
-      if (pickMode) onPick({ lat: e.latlng.lat, lng: e.latlng.lng });
-    });
 
     return () => {
       mapInstance.current?.remove();
@@ -55,8 +53,13 @@ function FloodMap({ network, routeCoords, start, end, activeReports, pickMode, o
     const map = mapInstance.current;
     if (!map) return;
     layersRef.current.roads.forEach((l) => map.removeLayer(l));
+    const roadStyle = (condition) => {
+      if (condition === 'BLOCKED') return { color: '#dc2626', weight: 5, opacity: 0.9 };
+      if (condition === 'HIGH_RISK') return { color: '#f59e0b', weight: 5, opacity: 0.9 };
+      return { color: '#64748b', weight: 3, opacity: 0.6 };
+    };
     layersRef.current.roads = (network.segments || []).map((s) =>
-      L.polyline([s.start, s.end], { color: '#64748b', weight: 4, opacity: 0.7 }).addTo(map)
+      L.polyline([s.start, s.end], roadStyle(s.condition)).addTo(map)
     );
   }, [network]);
 
@@ -93,11 +96,14 @@ function FloodMap({ network, routeCoords, start, end, activeReports, pickMode, o
     const map = mapInstance.current;
     if (!map) return;
     layersRef.current.hazards.forEach((m) => map.removeLayer(m));
-    layersRef.current.hazards = activeReports.map((r) =>
-      L.circleMarker([r.latitude, r.longitude], {
-        radius: 10, color: '#ef4444', fillColor: '#f87171', fillOpacity: 0.8,
-      }).addTo(map).bindPopup(`${r.report_type} (sev ${r.severity})`)
-    );
+    // The API returns each report's position as report.location.{latitude, longitude}.
+    layersRef.current.hazards = activeReports
+      .filter((r) => r.location && Number.isFinite(r.location.latitude) && Number.isFinite(r.location.longitude))
+      .map((r) =>
+        L.circleMarker([r.location.latitude, r.location.longitude], {
+          radius: 10, color: '#ef4444', fillColor: '#f87171', fillOpacity: 0.8,
+        }).addTo(map).bindPopup(`${r.report_type} (sev ${r.severity})`)
+      );
   }, [activeReports]);
 
   return <div ref={mapRef} style={{ height: '100%', width: '100%' }} />;
@@ -113,8 +119,16 @@ export default function App() {
   const [end, setEnd] = useState(null);
   const [pickMode, setPickMode] = useState(null);
   const [status, setStatus] = useState('');
-  const [token, setToken] = useState(localStorage.getItem('adminToken') || '');
-  const [loginForm, setLoginForm] = useState({ username: 'admin', password: 'admin123' });
+  const [token, setToken] = useState(() => {
+    try {
+      const stored = sessionStorage.getItem('adminToken') || '';
+      return stored && isTokenValid(stored) ? stored : '';
+    } catch {
+      return '';
+    }
+  });
+  const [loginForm, setLoginForm] = useState({ username: '', password: '' });
+  const [routeInfo, setRouteInfo] = useState(null);
   const [reportForm, setReportForm] = useState({
     latitude: 7.297, longitude: 81.672, report_type: 'FLOODED_ROAD', severity: 3, description: '',
   });
@@ -125,11 +139,26 @@ export default function App() {
       setNetwork(net);
       setActiveReports(reports);
     } catch {
-      setStatus('Cannot reach API. Start backend: cd backend\\app && go run .\\cmd\\api\\main.go');
+      setStatus('Cannot reach the API. Is the backend running?');
     }
   }, []);
 
   useEffect(() => { refresh(); }, [refresh]);
+
+  // the API client reads the current admin token from here
+  setAdminToken(token);
+
+  const signOut = useCallback((message = '') => {
+    setToken('');
+    setPendingReports([]);
+    try { sessionStorage.removeItem('adminToken'); } catch { /* ignore */ }
+    if (message) setStatus(message);
+  }, []);
+
+  useEffect(() => {
+    setUnauthorizedHandler(() => signOut('Your session has expired. Please log in again.'));
+    return () => setUnauthorizedHandler(null);
+  }, [signOut]);
 
   const handlePick = useCallback((pt) => {
     if (pickMode === 'start') setStart(pt);
@@ -144,10 +173,14 @@ export default function App() {
     try {
       const data = await getRoute(start, end);
       setRouteCoords(data.coordinates || []);
-      setStatus(`Route found (cost ${data.total_cost?.toFixed(2)})`);
+      setRouteInfo(data);
+      const km = (data.distance_m / 1000).toFixed(1);
+      const min = Math.max(1, Math.round(data.eta_s / 60));
+      setStatus(data.warning ? data.warning : `Route found: ${km} km, about ${min} min`);
     } catch (e) {
-      setStatus(e.response?.data?.error || 'Route failed');
+      setStatus(errorMessage(e, 'Route failed'));
       setRouteCoords([]);
+      setRouteInfo(null);
     }
   };
 
@@ -157,38 +190,59 @@ export default function App() {
       setStatus('Report submitted — pending admin approval');
       refresh();
     } catch (e) {
-      setStatus(e.response?.data?.error || 'Submit failed');
+      setStatus(errorMessage(e, 'Submit failed'));
     }
   };
 
   const doLogin = async () => {
     try {
       const data = await login(loginForm.username, loginForm.password);
+      setAdminToken(data.token); // the next call (pending reports) must already carry it
       setToken(data.token);
-      localStorage.setItem('adminToken', data.token);
+      try { sessionStorage.setItem('adminToken', data.token); } catch { /* ignore */ }
+      setLoginForm({ username: '', password: '' });
       setStatus('Admin logged in');
-      setPendingReports(await getPendingReports(data.token));
-    } catch {
-      setStatus('Login failed');
+    } catch (e) {
+      setStatus(e.status === 401 ? 'Wrong username or password' : errorMessage(e, 'Login failed'));
+      return;
+    }
+    try {
+      setPendingReports(await getPendingReports());
+    } catch (e) {
+      setStatus(errorMessage(e, 'Could not load pending reports'));
     }
   };
 
   const loadPending = async () => {
     if (!token) return;
-    setPendingReports(await getPendingReports(token));
+    try {
+      setPendingReports(await getPendingReports());
+    } catch (e) {
+      if (e.status !== 401) setStatus(errorMessage(e, 'Could not load pending reports'));
+    }
   };
 
   const handleApprove = async (id) => {
-    await approveReport(token, id);
-    await loadPending();
-    await refresh();
-    setStatus('Report approved — affects routing');
+    try {
+      await approveReport(id);
+      await loadPending();
+      await refresh();
+      setStatus('Report approved — affects routing');
+    } catch (e) {
+      if (e.status !== 401) setStatus(errorMessage(e, 'Approve failed'));
+      if (e.status === 409 || e.status === 404) loadPending();
+    }
   };
 
   const handleReject = async (id) => {
-    await rejectReport(token, id);
-    await loadPending();
-    setStatus('Report rejected');
+    try {
+      await rejectReport(id);
+      await loadPending();
+      setStatus('Report rejected');
+    } catch (e) {
+      if (e.status !== 401) setStatus(errorMessage(e, 'Reject failed'));
+      if (e.status === 409 || e.status === 404) loadPending();
+    }
   };
 
   return (
@@ -212,6 +266,12 @@ export default function App() {
               End: {end ? `${end.lat.toFixed(4)}, ${end.lng.toFixed(4)}` : '—'}
             </div>
             <button className="primary" onClick={calcRoute}>Find Safest Route</button>
+            {routeInfo && (
+              <div className="status">
+                {(routeInfo.distance_m / 1000).toFixed(1)} km · about {Math.max(1, Math.round(routeInfo.eta_s / 60))} min
+                {routeInfo.crosses_blocked && <><br />Uses {routeInfo.blocked_segments} closed road segment(s)</>}
+              </div>
+            )}
           </div>
         )}
 
@@ -253,6 +313,7 @@ export default function App() {
             ) : (
               <>
                 <button className="secondary" onClick={loadPending}>Refresh pending</button>
+                <button className="secondary" onClick={() => signOut('Logged out')}>Log out</button>
                 {pendingReports.length === 0 && <p>No pending reports</p>}
                 {pendingReports.map((r) => (
                   <div key={r.id} className="report-card">

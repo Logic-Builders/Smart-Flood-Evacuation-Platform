@@ -3,24 +3,18 @@ import {
   IconOverview, IconReports, IconWeather, IconDam, IconMap,
 } from '../UI/Icons';
 import { useAuth } from '../../context/AuthContext';
-import { BASE_URL } from '../../config';
 import styles from './SectionNav.module.css';
 
 export const SectionNav = ({ activeTab, onTabChange }) => {
-  const { token } = useAuth();
+  const { api } = useAuth();
   const [pendingCount, setPendingCount] = useState(0);
 
   useEffect(() => {
     let cancelled = false;
     const fetchPendingCount = async () => {
       try {
-        const res = await fetch(`${BASE_URL}/api/v1/admin/reports/pending`, {
-          headers: { Authorization: `Bearer ${token}` },
-        });
-        const data = await res.json();
-        if (!cancelled && data.success) {
-          setPendingCount((data.data.reports || []).length);
-        }
+        const pending = await api.getPendingReports();
+        if (!cancelled) setPendingCount(pending.length);
       } catch {
         // leave count as-is on failure
       }
@@ -28,7 +22,7 @@ export const SectionNav = ({ activeTab, onTabChange }) => {
     fetchPendingCount();
     const interval = setInterval(fetchPendingCount, 30000);
     return () => { cancelled = true; clearInterval(interval); };
-  }, [token]);
+  }, [api]);
 
   const navItems = [
     { id: 'overview', label: 'Overview', Icon: IconOverview },

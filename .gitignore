@@ -1,3 +1,15 @@
 .env
 .env.local
 node_modules/
+
+# local binaries and logs
+*.exe
+__pycache__/
+*.log
+
+# machine-specific compose settings
+docker-compose.override.yml
+
+# build output (regenerate with npm run build)
+frontend/dist/
+dashboard/build/

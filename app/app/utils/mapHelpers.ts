@@ -1,8 +1,8 @@
 import {
-  BASE_URL, C, DETOUR_OFFSET_DEG, PROXIMITY_M,
+  BASE_URL, C, PROXIMITY_M,
 } from '../constants/mapConstants';
 import type {
-  Coord, FloodZone, HazardReport, NavStep, RouteOption, RouteSegment,
+  Coord, FloodZone, NavStep, RouteOption, RouteSegment,
 } from '../constants/mapConstants';
 
 // ─── AbortSignal polyfill ─────────────────────────────────────────────────────
@@ -52,62 +52,6 @@ export function routeIntersectsZones(coords: Coord[], zones: FloodZone[]): Flood
   return Array.from(hits.values());
 }
 
-export function computeDetourWaypoints(coords: Coord[], zone: FloodZone): Coord[] {
-  const poly = zone.boundary.coordinates;
-  let entryIdx = -1, exitIdx = -1;
-  for (let i = 0; i < coords.length; i++) {
-    if (pointInPolygon(coords[i], poly)) {
-      if (entryIdx === -1) entryIdx = i;
-      exitIdx = i;
-    }
-  }
-  if (entryIdx === -1) return [];
-  const centLat = poly.reduce((s, c) => s + c.latitude,  0) / poly.length;
-  const centLon = poly.reduce((s, c) => s + c.longitude, 0) / poly.length;
-  const midLat  = (coords[entryIdx].latitude  + coords[exitIdx].latitude)  / 2;
-  const midLon  = (coords[entryIdx].longitude + coords[exitIdx].longitude) / 2;
-  const dLat = midLat - centLat, dLon = midLon - centLon;
-  const len  = Math.sqrt(dLat * dLat + dLon * dLon) || 0.001;
-  const norm = { lat: dLat / len, lon: dLon / len };
-  const lats = poly.map(c => c.latitude);
-  const lons = poly.map(c => c.longitude);
-  const halfDiag = Math.sqrt(
-    (Math.max(...lats) - Math.min(...lats)) ** 2 +
-    (Math.max(...lons) - Math.min(...lons)) ** 2
-  ) / 2;
-  const offset = halfDiag + DETOUR_OFFSET_DEG;
-  const px = -norm.lon, py = norm.lat;
-  return [
-    { latitude: centLat + norm.lat * offset + px * offset * 0.6, longitude: centLon + norm.lon * offset + py * offset * 0.6 },
-    { latitude: centLat + norm.lat * offset - px * offset * 0.6, longitude: centLon + norm.lon * offset - py * offset * 0.6 },
-  ];
-}
-
-export function computeHazardDetourWaypoints(coords: Coord[], reports: HazardReport[]): Coord[] {
-  const waypoints: Coord[] = [];
-  const HAZARD_AVOID_M    = 400;
-  const HAZARD_OFFSET_DEG = 0.004;
-  for (const report of reports) {
-    if (report.severity < 3 && report.report_type !== 'BLOCKED_ROAD') continue;
-    if (!coords.find(c => distM(c, report.location) < HAZARD_AVOID_M)) continue;
-    let closestIdx = 0, minD = Infinity;
-    for (let i = 0; i < coords.length; i++) {
-      const d = distM(coords[i], report.location);
-      if (d < minD) { minD = d; closestIdx = i; }
-    }
-    const prevPt = coords[Math.max(0, closestIdx - 1)];
-    const nextPt = coords[Math.min(coords.length - 1, closestIdx + 1)];
-    const rLat = nextPt.latitude  - prevPt.latitude;
-    const rLon = nextPt.longitude - prevPt.longitude;
-    const len  = Math.sqrt(rLat ** 2 + rLon ** 2) || 0.001;
-    waypoints.push({
-      latitude:  report.location.latitude  + (-rLon / len) * HAZARD_OFFSET_DEG,
-      longitude: report.location.longitude + ( rLat / len) * HAZARD_OFFSET_DEG,
-    });
-  }
-  return waypoints;
-}
-
 export function colorSegments(coords: Coord[], zones: FloodZone[]): RouteSegment[] {
   if (coords.length < 2) return [];
   const segs: RouteSegment[] = [];
@@ -132,116 +76,157 @@ export function colorSegments(coords: Coord[], zones: FloodZone[]): RouteSegment
   return segs;
 }
 
-// ─── OSRM routing ─────────────────────────────────────────────────────────────
+// ─── Geocoding ────────────────────────────────────────────────────────────────
 
-async function fetchOSRM(waypoints: Coord[]): Promise<any> {
-  const wStr = waypoints.map(w => `${w.longitude},${w.latitude}`).join(';');
-  const res  = await fetch(
-    `https://router.project-osrm.org/route/v1/driving/${wStr}?overview=full&geometries=geojson&steps=true&alternatives=true`,
-    { signal: abortAfter(12_000) }
-  );
-  return res.json();
+// Resolves typed text with the same service that supplies the search
+// suggestions (OpenStreetMap Nominatim), so a place the user picked from the
+// list always resolves to the position they saw. Returns null when not found.
+export async function geocodeText(text: string): Promise<Coord | null> {
+  try {
+    const r = await fetch(
+      `https://nominatim.openstreetmap.org/search?format=json&q=${encodeURIComponent(text)}&countrycodes=lk&limit=1`,
+      { signal: abortAfter(8000) },
+    );
+    if (!r.ok) return null;
+    const data = await r.json();
+    if (Array.isArray(data) && data.length) {
+      const lat = parseFloat(data[0].lat), lon = parseFloat(data[0].lon);
+      if (Number.isFinite(lat) && Number.isFinite(lon)) return { latitude: lat, longitude: lon };
+    }
+  } catch { /* fall back to the device geocoder */ }
+  return null;
 }
 
-// Queries the backend's own A*-based /api/v1/route, which walks the real,
-// flood-risk-weighted road graph (see routing_service.go). Its response has no
-// turn-by-turn steps/ETA, so the coordinates are used as OSRM waypoints below to
-// still get real street geometry + navigable steps, while the *path* reflects
-// the backend's risk weighting rather than a generic driving route.
-// Returns null on any failure so callers can fall back to the OSRM-only flow.
-async function fetchBackendRoute(start: Coord, end: Coord): Promise<Coord[] | null> {
+// ─── Backend routing ──────────────────────────────────────────────────────────
+//
+// The route shown is exactly the one the backend computed (A* over the real,
+// hazard-weighted road network). There is no third-party routing service and no
+// client-side guessing: if the backend cannot produce a route, the user is told
+// why instead of being shown something that was never checked for hazards.
+
+export class RouteError extends Error {}
+
+type BackendRoute = {
+  coordinates: [number, number][];   // [lat, lng] polyline following the roads
+  distance_m: number;
+  eta_s: number;
+  crosses_blocked: boolean;
+  blocked_segments: number;
+  warning?: string;
+};
+
+function describeFailure(status: number, serverMessage?: string): string {
+  switch (status) {
+    case 400: return serverMessage ?? 'The route request was not valid.';
+    case 404: return 'No route could be found between these two points.';
+    case 422: return serverMessage ?? 'That location is outside the area covered by the routing system.';
+    case 429: return 'Too many requests. Please wait a moment and try again.';
+    case 503: return 'The routing service is temporarily unavailable. Please try again shortly.';
+    default:  return 'The routing service returned an error. Please try again.';
+  }
+}
+
+export async function fetchBackendRoute(start: Coord, end: Coord): Promise<BackendRoute> {
+  let res: Response;
   try {
-    const res = await fetch(`${BASE_URL}/api/v1/route`, {
+    res = await fetch(`${BASE_URL}/api/v1/route`, {
       method: 'POST',
-      headers: { 'Content-Type': 'application/json', 'bypass-tunnel-reminder': 'true' },
+      headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({
         start_lat: start.latitude, start_lng: start.longitude,
         end_lat: end.latitude, end_lng: end.longitude,
       }),
-      signal: abortAfter(8_000),
+      signal: abortAfter(15_000),
     });
-    const json = await res.json();
-    if (!res.ok || !json.success || !json.data?.coordinates?.length) return null;
-    return json.data.coordinates.map(([lat, lng]: number[]) => ({ latitude: lat, longitude: lng }));
   } catch {
-    return null;
+    throw new RouteError('Cannot reach the routing server. Check your connection and try again.');
   }
+  let json: any = null;
+  try { json = await res.json(); } catch { /* body was not JSON */ }
+  if (!res.ok || !json?.success || !json.data?.coordinates?.length) {
+    throw new RouteError(describeFailure(res.status, json?.error));
+  }
+  return json.data as BackendRoute;
+}
+
+const toRad = (d: number) => (d * Math.PI) / 180;
+
+function bearing(a: Coord, b: Coord): number {
+  const y = Math.sin(toRad(b.longitude - a.longitude)) * Math.cos(toRad(b.latitude));
+  const x = Math.cos(toRad(a.latitude)) * Math.sin(toRad(b.latitude)) -
+    Math.sin(toRad(a.latitude)) * Math.cos(toRad(b.latitude)) * Math.cos(toRad(b.longitude - a.longitude));
+  return (Math.atan2(y, x) * 180 / Math.PI + 360) % 360;
+}
+
+function turnModifier(delta: number): string {
+  const side = delta > 0 ? 'right' : 'left';
+  const a = Math.abs(delta);
+  if (a < 60)  return `slight ${side}`;
+  if (a > 135) return `sharp ${side}`;
+  return side;
+}
+
+const TURN_THRESHOLD_DEG = 40;
+const MIN_STEP_M         = 25;
+
+// The backend returns the road geometry but no spoken instructions, so simple
+// turn-by-turn steps are derived from the polyline: one step wherever the road
+// bends by more than TURN_THRESHOLD_DEG (ignoring bends closer than MIN_STEP_M).
+export function buildStepsFromPolyline(coords: Coord[], secondsPerMeter: number): NavStep[] {
+  if (coords.length < 2) return [];
+  type Mark = { idx: number; type: string; modifier?: string };
+  const marks: Mark[] = [{ idx: 0, type: 'depart' }];
+  let distSinceMark = 0;
+
+  for (let i = 1; i < coords.length - 1; i++) {
+    distSinceMark += distM(coords[i - 1], coords[i]);
+    if (distSinceMark < MIN_STEP_M) continue;
+    const bIn  = bearing(coords[i - 1], coords[i]);
+    const bOut = bearing(coords[i], coords[i + 1]);
+    const delta = ((bOut - bIn + 540) % 360) - 180;
+    if (Math.abs(delta) >= TURN_THRESHOLD_DEG) {
+      marks.push({ idx: i, type: 'turn', modifier: turnModifier(delta) });
+      distSinceMark = 0;
+    }
+  }
+  marks.push({ idx: coords.length - 1, type: 'arrive' });
+
+  return marks.map((m, k) => {
+    const nextIdx = k + 1 < marks.length ? marks[k + 1].idx : m.idx;
+    let dist = 0;
+    for (let i = m.idx; i < nextIdx; i++) dist += distM(coords[i], coords[i + 1]);
+    const c = coords[m.idx];
+    return {
+      maneuver: { type: m.type, modifier: m.modifier, location: [c.longitude, c.latitude] as [number, number] },
+      name: '',
+      distance: dist,
+      duration: dist * secondsPerMeter,
+    };
+  });
 }
 
 export async function buildSafeRoute(
-  start: Coord, end: Coord, zones: FloodZone[], hazards: HazardReport[]
-): Promise<{ safest: RouteOption; fastest: RouteOption }> {
-  const raw = await fetchOSRM([start, end]);
-  if (!raw.routes?.length) throw new Error('No route found. Check your locations.');
-
-  const rawRoute  = raw.routes[0];
-  const rawCoords: Coord[] = rawRoute.geometry.coordinates.map(([lng, lat]: number[]) => ({ latitude: lat, longitude: lng }));
-  const hitZones  = routeIntersectsZones(rawCoords, zones);
-
-  let safestCoords = rawCoords;
-  let safestSteps: NavStep[] = rawRoute.legs[0].steps;
-  let safestDist  = rawRoute.distance as number;
-  let safestDur   = rawRoute.duration as number;
-  let didDetour   = false;
-
-  const backendWaypoints = await fetchBackendRoute(start, end);
-
-  if (backendWaypoints && backendWaypoints.length > 0) {
-    try {
-      const backendRouted = await fetchOSRM([start, ...backendWaypoints, end]);
-      if (backendRouted.routes?.length) {
-        const br = backendRouted.routes[0];
-        safestCoords = br.geometry.coordinates.map(([lng, lat]: number[]) => ({ latitude: lat, longitude: lng }));
-        safestSteps  = br.legs.flatMap((l: any) => l.steps);
-        safestDist   = br.distance;
-        safestDur    = br.duration;
-        didDetour    = true;
-      }
-    } catch (_) {}
-  }
-
-  // Backend unreachable/no path — fall back to the client-side flood/hazard
-  // detour heuristic against the plain OSRM route.
-  if (!didDetour) {
-    const floodDetours: Coord[] = [];
-    for (const z of hitZones) floodDetours.push(...computeDetourWaypoints(rawCoords, z));
-    const hazardDetours = computeHazardDetourWaypoints(rawCoords, hazards);
-    const allDetours    = [...floodDetours, ...hazardDetours];
-    const deduped: Coord[] = [];
-    for (const wp of allDetours)
-      if (!deduped.some(d => distM(d, wp) < 300)) deduped.push(wp);
-
-    if (deduped.length > 0) {
-      try {
-        const detoured = await fetchOSRM([start, ...deduped, end]);
-        if (detoured.routes?.length) {
-          const dr = detoured.routes[0];
-          safestCoords = dr.geometry.coordinates.map(([lng, lat]: number[]) => ({ latitude: lat, longitude: lng }));
-          safestSteps  = dr.legs.flatMap((l: any) => l.steps);
-          safestDist   = dr.distance;
-          safestDur    = dr.duration;
-          didDetour    = true;
-        }
-      } catch (_) {}
-    }
-  }
-
-  const safestHits = routeIntersectsZones(safestCoords, zones);
+  start: Coord, end: Coord, zones: FloodZone[],
+): Promise<{ safest: RouteOption }> {
+  const data = await fetchBackendRoute(start, end);
+  const coords: Coord[] = data.coordinates.map(([lat, lng]) => ({ latitude: lat, longitude: lng }));
+  const hits = routeIntersectsZones(coords, zones);
+  const secondsPerMeter = data.distance_m > 0 ? data.eta_s / data.distance_m : 0;
 
   return {
     safest: {
-      label: didDetour ? 'Flood-Avoiding Route' : 'Safe Route',
-      tag: 'safest', color: C.secondary,
-      coords: safestCoords, segments: colorSegments(safestCoords, zones),
-      steps: safestSteps, distance: safestDist, duration: safestDur,
-      zonesHit: safestHits.map(z => z.gauge_id), detoured: didDetour,
-    },
-    fastest: {
-      label: 'Fastest Route', tag: 'fastest',
-      color: hitZones.length ? C.tertiary : C.primaryContainer,
-      coords: rawCoords, segments: colorSegments(rawCoords, zones),
-      steps: rawRoute.legs[0].steps, distance: rawRoute.distance, duration: rawRoute.duration,
-      zonesHit: hitZones.map(z => z.gauge_id), detoured: false,
+      label: 'Recommended route',
+      tag: 'safest',
+      color: data.crosses_blocked ? C.error : C.secondary,
+      coords,
+      segments: colorSegments(coords, zones),
+      steps: buildStepsFromPolyline(coords, secondsPerMeter),
+      distance: data.distance_m,
+      duration: data.eta_s,
+      zonesHit: hits.map(z => z.gauge_id || z.id),
+      detoured: false,
+      crossesBlocked: data.crosses_blocked,
+      warning: data.warning,
     },
   };
 }

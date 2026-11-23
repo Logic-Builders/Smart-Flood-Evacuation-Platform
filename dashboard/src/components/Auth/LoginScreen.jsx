@@ -8,12 +8,14 @@ export const LoginScreen = () => {
   const [password, setPassword] = useState('');
   const [isLoading, setIsLoading] = useState(false);
 
-  const handleLogin = () => {
+  const handleLogin = async () => {
+    if (isLoading) return;
     setIsLoading(true);
-    setTimeout(() => {
-      login(email, password);
+    try {
+      await login(email, password);
+    } finally {
       setIsLoading(false);
-    }, 200);
+    }
   };
 
   const handleKeyPress = (e) => {
@@ -39,7 +41,7 @@ export const LoginScreen = () => {
           placeholder="admin"
           value={email}
           onChange={(e) => setEmail(e.target.value)}
-          onKeyPress={handleKeyPress}
+          onKeyDown={handleKeyPress}
           autoComplete="off"
         />
         <div className={styles.loginLabel}>Password</div>
@@ -49,7 +51,7 @@ export const LoginScreen = () => {
           placeholder="••••••••"
           value={password}
           onChange={(e) => setPassword(e.target.value)}
-          onKeyPress={handleKeyPress}
+          onKeyDown={handleKeyPress}
         />
         <button
           className={styles.loginBtn}
@@ -59,9 +61,6 @@ export const LoginScreen = () => {
           {isLoading ? 'Authenticating...' : 'Authenticate →'}
         </button>
         <div className={styles.loginError}>{error}</div>
-        <p className={styles.demoHint}>
-          Demo: Ampara_Admin / logicBuilders &nbsp;
-        </p>
       </div>
     </div>
   );

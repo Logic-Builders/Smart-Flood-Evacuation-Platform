@@ -3,7 +3,6 @@ import { Card } from '../UI/Card';
 import { Button } from '../UI/Button';
 import { useToast } from '../../context/ToastContext';
 import { useAuth } from '../../context/AuthContext';
-import { BASE_URL } from '../../config';
 import styles from './Dams.module.css';
 
 const GATE_STATUSES = ['CLOSED', 'PARTIALLY_OPEN', 'OPEN', 'EMERGENCY_OPEN'];
@@ -29,7 +28,7 @@ const noteFor = (dam) => {
 
 export const Dams = () => {
   const { showToast } = useToast();
-  const { token } = useAuth();
+  const { api } = useAuth();
   const [dams, setDams] = useState([]);
   const [loading, setLoading] = useState(true);
   const [busyId, setBusyId] = useState(null);
@@ -42,9 +41,7 @@ export const Dams = () => {
   const loadDams = useCallback(async () => {
     setLoading(true);
     try {
-      const res = await fetch(`${BASE_URL}/api/v1/dams`);
-      const json = await res.json();
-      if (json.success) setDams(json.data?.dams || []);
+      setDams(await api.getDams());
     } catch {
       showToast('Failed to load dam data', 'var(--crit)');
     } finally {
@@ -58,14 +55,13 @@ export const Dams = () => {
   const handleMarkRisk = async (dam) => {
     setBusyId(dam.id);
     try {
-      const res = await fetch(`${BASE_URL}/api/v1/admin/dams/${dam.id}/alert`, {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${token}` },
-        body: JSON.stringify({ radius_km: dam.alert_radius_km || 10 }),
-      });
-      const json = await res.json();
-      if (!res.ok || !json.success) throw new Error(json.error || 'Failed to set alert');
-      showToast(`Downstream risk marked — ${json.data.roads_blocked} road(s) blocked`, 'var(--crit)');
+      const result = await api.setDamAlert(dam.id, dam.alert_radius_km || 10);
+      showToast(
+        result.roads_pending
+          ? 'Downstream risk marked — road closures will apply within a minute'
+          : `Downstream risk marked — ${result.roads_blocked ?? 0} road(s) blocked`,
+        'var(--crit)',
+      );
       loadDams();
     } catch (err) {
       showToast(err.message || 'Failed to mark downstream risk', 'var(--crit)');
@@ -77,13 +73,13 @@ export const Dams = () => {
   const handleClearRisk = async (dam) => {
     setBusyId(dam.id);
     try {
-      const res = await fetch(`${BASE_URL}/api/v1/admin/dams/${dam.id}/alert`, {
-        method: 'DELETE',
-        headers: { Authorization: `Bearer ${token}` },
-      });
-      const json = await res.json();
-      if (!res.ok || !json.success) throw new Error(json.error || 'Failed to clear alert');
-      showToast(`Alert cleared — ${json.data.roads_reopened} road(s) reopened`, 'var(--safe)');
+      const result = await api.clearDamAlert(dam.id);
+      showToast(
+        result.roads_pending
+          ? 'Alert cleared — roads will reopen within a minute'
+          : `Alert cleared — ${result.roads_reopened ?? 0} road(s) reopened`,
+        'var(--safe)',
+      );
       loadDams();
     } catch (err) {
       showToast(err.message || 'Failed to clear downstream risk', 'var(--crit)');
@@ -119,12 +115,8 @@ export const Dams = () => {
     }
     setSaving(true);
     const isEdit = formMode !== 'add';
-    const url = isEdit ? `${BASE_URL}/api/v1/admin/dams/${formMode}` : `${BASE_URL}/api/v1/admin/dams`;
     try {
-      const res = await fetch(url, {
-        method: isEdit ? 'PATCH' : 'POST',
-        headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${token}` },
-        body: JSON.stringify({
+      const payload = {
           name: form.name,
           river_name: form.river_name,
           latitude: Number(form.latitude),
@@ -136,10 +128,8 @@ export const Dams = () => {
           major_flood_level_m: Number(form.major_flood_level_m),
           gate_status: form.gate_status,
           discharge_rate_m3s: Number(form.discharge_rate_m3s) || 0,
-        }),
-      });
-      const json = await res.json();
-      if (!res.ok || !json.success) throw new Error(json.error || 'Save failed');
+      };
+      await (isEdit ? api.updateDam(formMode, payload) : api.createDam(payload));
       showToast(isEdit ? 'Dam station updated' : 'Dam station added', 'var(--safe)');
       closeForm();
       loadDams();

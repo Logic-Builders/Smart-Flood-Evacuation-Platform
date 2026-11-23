@@ -7,24 +7,57 @@ services:
       POSTGRES_DB: ${POSTGRES_DB:-flood_evacuation}
     volumes:
       - db_data:/var/lib/postgresql/data
-      - ./backend/app/database/database.sql:/docker-entrypoint-initdb.d/01-schema.sql:ro
     # Loopback-only (not reachable from outside the host) — lets local dev tools/scripts
     # (psql, import_roads.py) connect via localhost:5432 without exposing Postgres publicly.
     ports:
       - "127.0.0.1:5432:5432"
     restart: unless-stopped
     healthcheck:
-      test: ["CMD-SHELL", "pg_isready -U ${POSTGRES_USER:-postgres}"]
+      # -h 127.0.0.1 matters: during first-run init Postgres listens on a unix socket only, and a
+      # socket-only check would report healthy before the TCP server the other services use is up.
+      test: ["CMD-SHELL", "pg_isready -h 127.0.0.1 -U ${POSTGRES_USER:-postgres} -d ${POSTGRES_DB:-flood_evacuation}"]
       interval: 5s
       timeout: 5s
-      retries: 10
+      retries: 20
+
+  # One-shot job: creates/updates the database schema (numbered migrations embedded in
+  # the API binary, see backend/app/database/). Safe to run on every start.
+  migrate:
+    build:
+      context: ./backend/app
+      dockerfile: Dockerfile
+    command: ["/app/api", "migrate"]
+    environment:
+      DATABASE_URL: postgres://${POSTGRES_USER:-postgres}:${POSTGRES_PASSWORD:-password}@db:5432/${POSTGRES_DB:-flood_evacuation}?sslmode=disable
+    depends_on:
+      db:
+        condition: service_healthy
+    restart: "no"
+
+  # One-shot job: imports the OpenStreetMap road network the first time (does
+  # nothing when roads are already there). Uses the committed ./cache folder, so
+  # it works offline; without it, the first run needs internet access.
+  roads-import:
+    build:
+      context: ./scripts
+    environment:
+      DATABASE_URL: postgres://${POSTGRES_USER:-postgres}:${POSTGRES_PASSWORD:-password}@db:5432/${POSTGRES_DB:-flood_evacuation}
+    volumes:
+      - ./cache:/data/cache
+    depends_on:
+      migrate:
+        condition: service_completed_successfully
+    restart: "no"
 
   api:
     build:
       context: ./backend/app
       dockerfile: Dockerfile
+    # .env is optional only so `docker compose config` works before you create
+    # it; the API refuses to start with the example placeholder secrets.
     env_file:
-      - .env
+      - path: .env
+        required: false
     environment:
       PORT: "8080"
       APP_ENV: production
@@ -32,6 +65,10 @@ services:
     depends_on:
       db:
         condition: service_healthy
+      migrate:
+        condition: service_completed_successfully
+      roads-import:
+        condition: service_completed_successfully
     expose:
       - "8080"
     restart: unless-stopped
@@ -40,14 +77,14 @@ services:
       interval: 30s
       timeout: 5s
       retries: 3
-      start_period: 10s
+      start_period: 20s
 
   web:
     build:
       context: ./dashboard
       dockerfile: Dockerfile
       args:
-        REACT_APP_API_URL: ""
+        VITE_API_URL: ""
     ports:
       - "${WEB_PORT:-80}:80"
     depends_on:
@@ -56,10 +93,5 @@ services:
     restart: unless-stopped
 
 volumes:
-  # Adopts the pre-existing local dev DB volume (already has ~16k imported Ampara road
-  # segments from a prior manual `import_roads.py` run) instead of starting from empty.
-  # On a fresh machine with no such volume yet, either drop `external: true` + `name:`
-  # to let compose create a new one, or create it first: `docker volume create db_data`.
+  # Created and owned by compose, so this works on any machine.
   db_data:
-    external: true
-    name: 2b37cb9d29143e3fac966d80b37bc761eddb4f0c07ff65b247aff7c9abe6db4a

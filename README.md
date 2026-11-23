@@ -2,62 +2,32 @@
 
 A full-stack system that routes people around flood risk in real time instead of just finding the shortest path — built by **Logic Builders** as our first full-stack project, as a semester project, for Ampara, Sri Lanka.
 
-Rainfall, dam water levels, admin-declared flood zones, and citizen hazard reports are combined into a live risk layer over a real road network (~16k Ampara road segments). Risky or blocked roads get penalized or removed from the graph, and A* returns the safest path between two points — not necessarily the fastest one.
+Admin-declared flood zones, dam downstream alerts and approved citizen hazard reports are combined into a live
+risk layer over a real road network (about 16,000 intersections and 44,000 directed road segments for Ampara
+District). Closed roads are skipped, risky roads cost more, and A* returns the cheapest route between two points.
 
 ## Repository structure
 
 ```
 Smart-Flood-Evacuation-Platform/
-│
-├── backend/app/                     Go API (clean architecture)
-│   ├── cmd/api/main.go              Entry point — wiring, routes, server start
-│   ├── config/config.go             Env-based config
-│   ├── database/database.sql        Postgres/PostGIS schema
-│   ├── internal/
-│   │   ├── domain/                  Core entities: RoadSegment, FloodZone, Dam, HazardReport, User, Weather
-│   │   ├── application/             Use-case/service layer
-│   │   │   ├── routing/             RoutingService + RiskEvaluator — builds the graph, runs A*
-│   │   │   ├── reports/             Hazard report submission + admin approve/reject workflow
-│   │   │   ├── floodzones/          Flood zone CRUD, blocks/penalizes roads inside a zone
-│   │   │   ├── dams/                Dam water levels + downstream road alerts
-│   │   │   ├── weather/             Rainfall/weather data ingestion
-│   │   │   └── floodhub/            Optional Google Flood Hub gauge poller (predictive zones)
-│   │   ├── infrastructure/
-│   │   │   ├── repositories/postgres/   PostGIS-backed repositories
-│   │   │   └── external/                Flood data adapters (mock + Google Flood Hub)
-│   │   └── interfaces/
-│   │       ├── http/handlers/       Gin route handlers
-│   │       ├── http/middleware/     JWT auth, CORS
-│   │       └── dto/                 Request/response DTOs
-│   ├── pkg/
-│   │   ├── graph/                   Generic graph + A* implementation
-│   │   ├── geo/                     Haversine distance, etc.
-│   │   └── jwt/                     Token issue/verify
-│   └── Dockerfile
-│
-├── frontend/                        Public web app (React + Vite) — plan a route, submit a hazard report
-│   └── src/ (App.jsx, api.js, main.jsx)
-│
-├── dashboard/                       Admin dashboard (React) — authorities review reports & monitor conditions
-│   └── src/
-│       ├── context/                 Auth + Toast state
-│       └── components/
-│           ├── Auth/                Login screen
-│           ├── Layout/              Topbar, Sidebar
-│           ├── Pages/                Overview, Reports, Weather, Dams, Map, System
-│           └── UI/                   Button, Card, Badge, Toast
-│
-├── app/                             Mobile app (React Native + Expo)
-│   └── app/
-│       ├── (tabs)/                  index, map, report
-│       └── components/
-│
-├── scripts/                         import_roads.py + SQL migrations (real Ampara road network import)
-├── docker-compose.yml                db (PostGIS) + api (Go) + web (dashboard, served via nginx)
-├── .env.example
-├── DEPLOY.md                        Docker/VPS deployment guide
-├── MVP-RUN.md                       Run everything locally without Docker
-└── README.md
+|
+|-- backend/app/                     Go API (clean architecture)
+|   |-- cmd/api/main.go              entry point: wiring, routes, `api migrate`
+|   |-- config/                      env-based config
+|   |-- database/                    numbered SQL migrations (embedded) + runner
+|   |-- internal/                    domain / application / infrastructure / interfaces
+|   `-- pkg/                         graph (A*), geo, jwt
+|
+|-- dashboard/                       admin dashboard (React + Vite)
+|-- frontend/                        public web app (React + Vite): route + report
+|-- app/                             mobile app (React Native + Expo)
+|-- packages/api-client/             single source of the API client used by the two web apps
+|-- scripts/                         import_roads.py (OSM road import), sync-api-client.mjs
+|-- cache/                           OpenStreetMap download cache (lets the road import run offline)
+|-- docker-compose.yml               db + migrate + roads-import + api + web (dashboard behind nginx)
+|-- .env.example
+|-- DEPLOY.md                        Docker / VPS deployment
+`-- MVP-RUN.md                       run everything locally
 ```
 
 ## System flow
@@ -68,7 +38,7 @@ Dam Water Level ───────┼──▶ Risk Evaluator ──▶ Combi
 User Hazard Reports ────┤                              │
 Flood Hub Gauges (opt.) ┘                              ▼
                                           Modify Graph Edge Weights
-                                       (block flooded roads, penalize risky ones)
+                                       (close blocked roads, penalize risky ones)
                                                         │
                                                         ▼
                                                      Run A*
@@ -82,31 +52,24 @@ Flood Hub Gauges (opt.) ┘                              ▼
 | Layer | Tech |
 |---|---|
 | Backend API | Go, Gin, clean architecture (domain / application / infrastructure / interfaces) |
+| Schema | numbered SQL migrations embedded in the API, applied automatically |
 | Database | PostgreSQL + PostGIS |
 | Web app | React + Vite |
-| Admin dashboard | React (CSS Modules, Context API) |
+| Admin dashboard | React + Vite (CSS Modules, Context API) |
+| Shared code | `packages/api-client` copied into both web apps by `scripts/sync-api-client.mjs` |
 | Mobile app | React Native (Expo) |
 | Auth | JWT |
 | Deployment | Docker Compose + nginx |
 
 ## API endpoints
 
-| Method | Path | Notes |
-|---|---|---|
-| GET | `/health` | Health check |
-| POST | `/auth/login` | Admin login |
-| POST | `/api/v1/reports` | Submit a hazard report |
-| GET | `/api/v1/reports/active` | Approved, currently active reports |
-| GET | `/api/v1/network` | Road network graph |
-| POST /GET | `/api/v1/route` | Compute safest route between two points |
-| GET | `/api/v1/flood-zones` | Active flood zones |
-| GET | `/api/v1/weather` | Recent weather/rainfall data |
-| GET | `/api/v1/dams` | Dam status |
-| — | `/api/v1/admin/*` (JWT-protected) | Approve/reject reports, manage flood zones, weather, dams |
+See [backend/app/README.md](backend/app/README.md#api) for the full table. In short: public routes for routing, flood
+zones, dams, weather and report submission; `/api/v1/admin/*` (JWT, admin role) for approving, rejecting and removing
+reports and managing flood zones, dams and weather data.
 
 ## Running locally
 
-See [MVP-RUN.md](MVP-RUN.md) for a quick local run (Go backend + Vite frontend, no Docker) and [DEPLOY.md](DEPLOY.md) for the full Dockerized stack (Postgres/PostGIS + API + dashboard behind nginx).
+See [MVP-RUN.md](MVP-RUN.md) for a local run (database in Docker, Go backend and Vite frontend on your machine) and [DEPLOY.md](DEPLOY.md) for the full Dockerized stack (Postgres/PostGIS + migrations + road import + API + dashboard behind nginx).
 
 ## Roadmap
 

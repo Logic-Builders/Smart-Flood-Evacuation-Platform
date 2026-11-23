@@ -32,13 +32,14 @@ const RouteSheet: React.FC<RouteSheetProps> = ({
       <View style={rs.handle} />
       <View style={rs.titleRow}>
         <Text style={rs.title}>Choose Route</Text>
-        <Text style={rs.subtitle}>{options.length} optimal paths detected</Text>
+        <Text style={rs.subtitle}>{options.length === 1 ? 'Route calculated from live hazard data' : `${options.length} routes found`}</Text>
       </View>
 
       {options.map((opt, i) => {
         const isSafest = opt.tag === 'safest';
         const selected = selectedIdx === i;
         const hasRisk  = opt.zonesHit.length > 0;
+        const closed   = !!opt.crossesBlocked;
         return (
           <TouchableOpacity
             key={`${opt.tag}-${i}`}
@@ -52,14 +53,12 @@ const RouteSheet: React.FC<RouteSheetProps> = ({
               </View>
               <View style={{ flex: 1, marginLeft: 12 }}>
                 <Text style={[rs.cardTitle, { color: opt.color }]}>
-                  {isSafest ? 'Safest Path' : 'Fastest Path'}
+                  {opt.label}
                 </Text>
                 <Text style={[rs.cardSubtitle, {
-                  color: isSafest ? '#137333' : (hasRisk ? C.error : C.outline),
+                  color: closed ? C.error : hasRisk ? C.warning : '#137333',
                 }]}>
-                  {isSafest
-                    ? (opt.detoured ? '✓ Verified Flood-Free' : '✓ Flood-Free Route')
-                    : (hasRisk ? '⚠ Passes Flood Zone' : 'No hazards')}
+                  {closed ? '⛔ Uses closed roads' : hasRisk ? '⚠ Passes flood zone' : '✓ Avoids flood zones'}
                 </Text>
               </View>
               <View style={{ alignItems: 'flex-end' }}>
@@ -70,9 +69,11 @@ const RouteSheet: React.FC<RouteSheetProps> = ({
 
             <View style={rs.cardFoot}>
               <Text style={rs.cardFootNote}>
-                {isSafest
-                  ? (opt.detoured ? `Rerouted around ${options.find(o => o.tag === 'fastest')?.zonesHit.length ?? 0} zone(s)` : 'Clear of all flood zones')
-                  : (hasRisk ? `Caution — ${opt.zonesHit.length} zone(s) on route` : 'No hazards detected')}
+                {closed
+                  ? (opt.warning ?? 'No fully open route exists; follow official instructions.')
+                  : hasRisk
+                    ? `Caution — ${opt.zonesHit.length} zone(s) on route`
+                    : 'No known flood zones or reported hazards on this route'}
               </Text>
               {selected && (
                 <View style={[rs.selectedPill, { backgroundColor: opt.color }]}>

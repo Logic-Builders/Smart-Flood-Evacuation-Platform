@@ -2,6 +2,7 @@ package postgres
 
 import (
 	"context"
+	"encoding/json"
 	"fmt"
 	"strings"
 
@@ -28,8 +29,10 @@ func NewPostgresRoadRepository(pool *pgxpool.Pool) *PostgresRoadRepository {
 func (r *PostgresRoadRepository) GetAllSegments() ([]*domain.RoadSegment, error) {
 	query := `
 		SELECT segment_id, start_node_id, end_node_id,
-		       COALESCE(length_meters, 0), condition, flood_risk, hazard_score, is_one_way,
-		       ST_Y(start_point), ST_X(start_point), ST_Y(end_point), ST_X(end_point)
+		       COALESCE(length_meters, 0), COALESCE(condition, 'PASSABLE'),
+		       COALESCE(flood_risk, 0), COALESCE(hazard_score, 0), COALESCE(is_one_way, FALSE),
+		       ST_Y(start_point), ST_X(start_point), ST_Y(end_point), ST_X(end_point),
+		       COALESCE(ST_AsGeoJSON(geometry), '')
 		FROM flood_system.road_segments
 		WHERE start_node_id IS NOT NULL AND end_node_id IS NOT NULL
 		  AND start_point IS NOT NULL AND end_point IS NOT NULL
@@ -45,11 +48,12 @@ func (r *PostgresRoadRepository) GetAllSegments() ([]*domain.RoadSegment, error)
 		var seg domain.RoadSegment
 		var lengthMeters float64
 		var startLat, startLng, endLat, endLng float64
+		var geoJSON string
 
 		if err := rows.Scan(
 			&seg.ID, &seg.StartNodeID, &seg.EndNodeID,
 			&lengthMeters, &seg.Condition, &seg.FloodRisk, &seg.HazardScore, &seg.IsOneWay,
-			&startLat, &startLng, &endLat, &endLng,
+			&startLat, &startLng, &endLat, &endLng, &geoJSON,
 		); err != nil {
 			return nil, fmt.Errorf("failed to scan road segment: %w", err)
 		}
@@ -57,6 +61,7 @@ func (r *PostgresRoadRepository) GetAllSegments() ([]*domain.RoadSegment, error)
 		seg.Distance = lengthMeters / 1000.0 // km, consistent with geo.Haversine's unit
 		seg.StartPoint = domain.GeoPoint{Lat: startLat, Lng: startLng}
 		seg.EndPoint = domain.GeoPoint{Lat: endLat, Lng: endLng}
+		seg.Geometry = parseLineString(geoJSON)
 		segments = append(segments, &seg)
 	}
 	if err := rows.Err(); err != nil {
@@ -218,10 +223,17 @@ func (r *PostgresRoadRepository) GetNetworkForMap() (nodes, segments []map[strin
 		return nil, nil, err
 	}
 
+	// One row per road between two intersections: two-way streets are stored as
+	// one row per direction, which would otherwise be drawn twice.
 	segRows, err := r.pool.Query(context.Background(), `
-		SELECT ST_Y(start_point), ST_X(start_point), ST_Y(end_point), ST_X(end_point)
+		SELECT DISTINCT ON (LEAST(start_node_id, end_node_id), GREATEST(start_node_id, end_node_id))
+		       ST_Y(start_point), ST_X(start_point), ST_Y(end_point), ST_X(end_point),
+		       COALESCE(condition::text, 'PASSABLE')
 		FROM flood_system.road_segments
 		WHERE start_point IS NOT NULL AND end_point IS NOT NULL
+		  AND start_node_id IS NOT NULL AND end_node_id IS NOT NULL
+		ORDER BY LEAST(start_node_id, end_node_id), GREATEST(start_node_id, end_node_id),
+		         (condition::text <> 'PASSABLE') DESC
 	`)
 	if err != nil {
 		return nil, nil, fmt.Errorf("failed to query road segments: %w", err)
@@ -230,12 +242,14 @@ func (r *PostgresRoadRepository) GetNetworkForMap() (nodes, segments []map[strin
 
 	for segRows.Next() {
 		var startLat, startLng, endLat, endLng float64
-		if err := segRows.Scan(&startLat, &startLng, &endLat, &endLng); err != nil {
+		var condition string
+		if err := segRows.Scan(&startLat, &startLng, &endLat, &endLng, &condition); err != nil {
 			return nil, nil, fmt.Errorf("failed to scan road segment: %w", err)
 		}
 		segments = append(segments, map[string]interface{}{
-			"start": []float64{startLat, startLng},
-			"end":   []float64{endLat, endLng},
+			"start":     []float64{startLat, startLng},
+			"end":       []float64{endLat, endLng},
+			"condition": condition,
 		})
 	}
 	if err := segRows.Err(); err != nil {
@@ -245,43 +259,125 @@ func (r *PostgresRoadRepository) GetNetworkForMap() (nodes, segments []map[strin
 	return nodes, segments, nil
 }
 
-// SetConditionInArea bulk-updates every road segment whose geometry falls
-// within radiusKM of center (e.g. a dam's downstream alert radius, or a
-// newly-created flood zone) to the given condition. Returns rows affected.
-func (r *PostgresRoadRepository) SetConditionInArea(center domain.GeoPoint, radiusKM float64, condition domain.RoadCondition) (int, error) {
-	query := `
-		UPDATE flood_system.road_segments
-		SET condition = $1, last_updated = NOW()
-		WHERE ST_DWithin(
-			geometry::geography,
-			ST_SetSRID(ST_MakePoint($2, $3), 4326)::geography,
-			$4
-		)
-	`
-	tag, err := r.pool.Exec(context.Background(), query, string(condition), center.Lng, center.Lat, radiusKM*1000)
+// recomputeConditionsSQL derives each road's condition from every active hazard
+// source at once:
+//
+//   - active flood zone, severity WARNING/EXTREME  -> BLOCKED
+//   - active flood zone, severity WATCH            -> HIGH_RISK
+//   - dam with an active downstream alert (radius)  -> BLOCKED
+//
+// The most severe source wins, and only rows whose condition actually changes
+// are written. Expired zones drop out through the active_flood_zones view.
+const buildDesiredConditionsSQL = `
+CREATE TEMP TABLE desired_conditions ON COMMIT DROP AS
+WITH zone_level AS (
+    SELECT s.segment_id,
+           MAX(CASE z.severity::text
+                   WHEN 'EXTREME' THEN 2
+                   WHEN 'WARNING' THEN 2
+                   WHEN 'WATCH'   THEN 1
+                   ELSE 0 END) AS lvl
+    FROM flood_system.road_segments s
+    JOIN flood_system.active_flood_zones z ON ST_Intersects(s.geometry, z.geometry)
+    GROUP BY s.segment_id
+),
+dam_level AS (
+    SELECT s.segment_id, 2 AS lvl
+    FROM flood_system.road_segments s
+    JOIN flood_system.dam_stations d
+      ON d.is_active AND d.downstream_alert
+     -- cheap index-friendly box filter first, then the exact geodesic distance
+     AND s.geometry && ST_Expand(d.location, COALESCE(d.alert_radius_km, 10) / 80.0)
+     AND ST_DWithin(s.geometry::geography, d.location::geography, COALESCE(d.alert_radius_km, 10) * 1000)
+    GROUP BY s.segment_id
+)
+SELECT s.segment_id,
+       GREATEST(COALESCE(z.lvl, 0), COALESCE(d.lvl, 0)) AS lvl
+FROM flood_system.road_segments s
+LEFT JOIN zone_level z ON z.segment_id = s.segment_id
+LEFT JOIN dam_level  d ON d.segment_id = s.segment_id
+`
+
+// applyDesiredConditionSQL writes one condition ($1) to every road whose
+// desired level ($2: 0 passable, 1 high risk, 2 blocked) differs from what is
+// stored. Passing the condition as a typed parameter avoids naming the enum type.
+const applyDesiredConditionSQL = `
+UPDATE flood_system.road_segments s
+SET condition = $1, last_updated = NOW()
+FROM desired_conditions d
+WHERE d.segment_id = s.segment_id
+  AND d.lvl = $2
+  AND s.condition IS DISTINCT FROM $1
+`
+
+// RecomputeConditions rebuilds every road's condition from all active hazard
+// sources in one transaction. An advisory lock serialises concurrent calls so
+// two admins acting at once cannot interleave half-applied states.
+func (r *PostgresRoadRepository) RecomputeConditions() (int, error) {
+	ctx := context.Background()
+	tx, err := r.pool.Begin(ctx)
 	if err != nil {
-		return 0, fmt.Errorf("failed to update road conditions in area: %w", err)
+		return 0, fmt.Errorf("failed to start road condition update: %w", err)
 	}
-	return int(tag.RowsAffected()), nil
+	defer tx.Rollback(ctx) //nolint:errcheck // no-op after Commit
+
+	if _, err := tx.Exec(ctx, `SELECT pg_advisory_xact_lock(727001)`); err != nil {
+		return 0, fmt.Errorf("failed to lock road condition update: %w", err)
+	}
+	if _, err := tx.Exec(ctx, buildDesiredConditionsSQL); err != nil {
+		return 0, fmt.Errorf("failed to compute desired road conditions: %w", err)
+	}
+
+	changed := 0
+	for _, step := range []struct {
+		condition domain.RoadCondition
+		level     int
+	}{
+		{domain.ConditionBlocked, 2},
+		{domain.ConditionHighRisk, 1},
+		{domain.ConditionSafe, 0},
+	} {
+		tag, err := tx.Exec(ctx, applyDesiredConditionSQL, string(step.condition), step.level)
+		if err != nil {
+			return 0, fmt.Errorf("failed to apply %s road conditions: %w", step.condition, err)
+		}
+		changed += int(tag.RowsAffected())
+	}
+	if err := tx.Commit(ctx); err != nil {
+		return 0, fmt.Errorf("failed to commit road conditions: %w", err)
+	}
+	return changed, nil
 }
 
-// SetConditionInPolygon bulk-updates every road segment intersecting the
-// given polygon to the given condition. Returns rows affected.
-func (r *PostgresRoadRepository) SetConditionInPolygon(polygon domain.GeoPolygon, condition domain.RoadCondition) (int, error) {
-	wkt, err := polygonToWKT(polygon)
-	if err != nil {
-		return 0, err
+// ArchiveExpired runs the database maintenance function that retires expired
+// reports, zones and alerts and deletes stale cached routes.
+func (r *PostgresRoadRepository) ArchiveExpired() error {
+	if _, err := r.pool.Exec(context.Background(), `SELECT flood_system.archive_expired_reports()`); err != nil {
+		return fmt.Errorf("failed to archive expired data: %w", err)
 	}
-	query := `
-		UPDATE flood_system.road_segments
-		SET condition = $1, last_updated = NOW()
-		WHERE ST_Intersects(geometry, ST_SetSRID(ST_GeomFromText($2), 4326))
-	`
-	tag, err := r.pool.Exec(context.Background(), query, string(condition), wkt)
-	if err != nil {
-		return 0, fmt.Errorf("failed to update road conditions in polygon: %w", err)
+	return nil
+}
+
+// parseLineString converts ST_AsGeoJSON output for a LineString
+// ({"type":"LineString","coordinates":[[lng,lat],...]}) into points. Anything
+// that is not a usable LineString yields nil so callers fall back to the
+// straight line between the segment's end points.
+func parseLineString(geoJSON string) []domain.GeoPoint {
+	if geoJSON == "" {
+		return nil
 	}
-	return int(tag.RowsAffected()), nil
+	var parsed struct {
+		Type        string       `json:"type"`
+		Coordinates [][2]float64 `json:"coordinates"`
+	}
+	if err := json.Unmarshal([]byte(geoJSON), &parsed); err != nil || parsed.Type != "LineString" || len(parsed.Coordinates) < 2 {
+		return nil
+	}
+	pts := make([]domain.GeoPoint, 0, len(parsed.Coordinates))
+	for _, c := range parsed.Coordinates {
+		pts = append(pts, domain.GeoPoint{Lat: c[1], Lng: c[0]})
+	}
+	return pts
 }
 
 // polygonToWKT renders a domain.GeoPolygon as a WKT POLYGON string, closing the

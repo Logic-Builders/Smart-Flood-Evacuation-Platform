@@ -1,8 +1,19 @@
 package repositories
 
 import (
+	"errors"
+	"time"
+
 	"github.com/google/uuid"
 	"github.com/logicbuilders/flood-evacuation-backend/internal/domain"
+)
+
+var (
+	// ErrNotFound means the requested row does not exist.
+	ErrNotFound = errors.New("not found")
+	// ErrConflict means the row exists but is not in a state that allows the
+	// requested change (e.g. approving a report that is not pending).
+	ErrConflict = errors.New("conflicting state")
 )
 
 // ReportRepository — Database implements this with real SQL
@@ -11,7 +22,13 @@ type ReportRepository interface {
 	GetByID(id uuid.UUID) (*domain.HazardReport, error)
 	GetPending() ([]*domain.HazardReport, error)
 	GetActive() ([]*domain.HazardReport, error)
-	UpdateStatus(id uuid.UUID, status domain.ValidationStatus) error
+	// Approve moves a PENDING report to APPROVED and sets its expiry. It
+	// returns ErrNotFound / ErrConflict when the report is missing / not pending.
+	Approve(id uuid.UUID, expiresAt time.Time) error
+	// Reject moves a PENDING report to REJECTED.
+	Reject(id uuid.UUID) error
+	// Archive retires an APPROVED report before its expiry (admin removal).
+	Archive(id uuid.UUID) error
 }
 
 // RoadRepository — roads and their current risk weights
@@ -23,13 +40,15 @@ type RoadRepository interface {
 	NearestNodeID(lat, lng float64) (uuid.UUID, error)
 	NodeCoords(nodeID uuid.UUID) (lat, lng float64, err error)
 	GetNetworkForMap() (nodes, segments []map[string]interface{}, err error)
-	// SetConditionInArea bulk-updates the condition of every segment whose
-	// geometry intersects the given circle (center + radius), returning how
-	// many rows changed. Used to auto-block/unblock roads near a hazard.
-	SetConditionInArea(center domain.GeoPoint, radiusKM float64, condition domain.RoadCondition) (int, error)
-	// SetConditionInPolygon is the arbitrary-polygon equivalent, used for
-	// flood zones (which aren't always circles).
-	SetConditionInPolygon(polygon domain.GeoPolygon, condition domain.RoadCondition) (int, error)
+	// RecomputeConditions derives every road's condition from ALL currently
+	// active hazard sources (active flood zones and dam downstream alerts) in
+	// one transaction and writes back only the roads that changed. Because the
+	// result depends on the full set of sources, clearing one source can never
+	// reopen a road that another source still closes. Returns rows changed.
+	RecomputeConditions() (int, error)
+	// ArchiveExpired retires expired reports/zones/alerts (see the SQL function
+	// archive_expired_reports()).
+	ArchiveExpired() error
 }
 
 // UserRepository — user management
@@ -39,21 +58,24 @@ type UserRepository interface {
 	GetByEmail(email string) (*domain.User, error)
 }
 
-// FloodDataSource — Google Flood Hub API or mock
+// FloodDataSource — flood risk zones stored in PostGIS
 type FloodDataSource interface {
 	GetFloodZones(region domain.GeoPolygon) ([]*domain.FloodZone, error)
 	GetFloodStatus(gaugeID string) (*domain.FloodStatus, error)
-	// DeactivateZone soft-deletes the zone and returns its boundary so the
-	// caller can revert any roads that were auto-blocked because of it.
-	DeactivateZone(id uuid.UUID) (domain.GeoPolygon, error)
+	// DeactivateZone soft-deletes the zone. It returns ErrNotFound when the
+	// zone does not exist.
+	DeactivateZone(id uuid.UUID) error
 	// CreateZone adds a flood warning as a circular zone (center + radius)
 	// rather than requiring admins to draw a polygon. gaugeID/dataSource let
 	// the Flood Hub poller tag zones it created (vs. "" for manual entries).
 	CreateZone(zoneName string, severity domain.FloodSeverity, center domain.GeoPoint, radiusKM float64, gaugeID, dataSource string) (*domain.FloodZone, error)
 	// FindActiveZoneByGauge returns the ID of the current active zone for a
-	// gauge, if any — used by the Flood Hub poller to avoid creating
-	// duplicate zones on every poll and to find its own zone to clear.
+	// gauge. It returns ErrNotFound when there is none (any other error is a
+	// real failure, e.g. the database being down).
 	FindActiveZoneByGauge(gaugeID string) (uuid.UUID, error)
+	// UpdateZoneSeverity changes an active zone's severity, reporting whether
+	// anything changed.
+	UpdateZoneSeverity(id uuid.UUID, severity domain.FloodSeverity) (bool, error)
 }
 
 // WeatherRepository — manually-entered rainfall/weather readings

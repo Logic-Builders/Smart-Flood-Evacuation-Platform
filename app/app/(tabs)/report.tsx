@@ -11,7 +11,6 @@ import { Feather } from '@expo/vector-icons';
 import MapPickerModal from '../components/reportPage/MapPickerModal';
 import IncidentTypeSelector from '../components/reportPage/IncidentTypeSelector';
 import SeveritySelector from '../components/reportPage/SeveritySelector';
-import PhotoPicker from '../components/reportPage/PhotoPicker';
 import { BlurView } from 'expo-blur';
 import {
   BASE_URL, C, FONT, MONO,
@@ -24,7 +23,6 @@ export default function FloodReportScreen() {
   const [reportType, setReportType]   = useState<ReportType>('FLOODED_ROAD');
   const [severity, setSeverity]       = useState(1);
   const [description, setDescription] = useState('');
-  const [images, setImages]           = useState<string[]>([]);
   const [loading, setLoading]         = useState(false);
   const [mapOpen, setMapOpen]         = useState(false);
   const [floodZones, setFloodZones]   = useState<FloodZone[]>([]);
@@ -43,9 +41,9 @@ export default function FloodReportScreen() {
   useEffect(() => {
     const ctrl  = new AbortController();
     const timer = setTimeout(() => ctrl.abort(), 5000);
-    fetch(`${BASE_URL}/api/v1/flood-zones`, { signal: ctrl.signal, headers: { 'bypass-tunnel-reminder': 'true' } })
+    fetch(`${BASE_URL}/api/v1/flood-zones`, { signal: ctrl.signal })
       .then(r => r.json())
-      .then(j => { if (j.success && j.data?.zones?.length) setFloodZones(j.data.zones); })
+      .then(j => { if (j.success && Array.isArray(j.data?.zones)) setFloodZones(j.data.zones); })
       .catch(() => {})
       .finally(() => clearTimeout(timer));
     return () => { ctrl.abort(); clearTimeout(timer); };
@@ -58,11 +56,14 @@ export default function FloodReportScreen() {
         coord.longitude < 79.6 || coord.longitude > 81.9)
       return Alert.alert('Invalid Location', 'Location must be within Sri Lanka.');
 
+    const ctrl  = new AbortController();
+    const timer = setTimeout(() => ctrl.abort(), 20_000);
     try {
       setLoading(true);
       const response = await fetch(`${BASE_URL}/api/v1/reports`, {
         method: 'POST',
-        headers: { 'Content-Type': 'application/json', 'bypass-tunnel-reminder': 'true' },
+        headers: { 'Content-Type': 'application/json' },
+        signal: ctrl.signal,
         body: JSON.stringify({
           latitude:    coord.latitude,
           longitude:   coord.longitude,
@@ -71,15 +72,24 @@ export default function FloodReportScreen() {
           description: description.trim(),
         }),
       });
-      const data = await response.json();
-      if (!response.ok || !data.success) throw new Error(data.error || 'Submission failed.');
+      let data: any = null;
+      try { data = await response.json(); } catch { /* not JSON */ }
+      if (!response.ok || !data?.success) {
+        throw new Error(
+          response.status === 429 ? 'Too many reports from this device. Please wait a minute and try again.'
+          : data?.error || 'The server could not accept the report. Please try again.',
+        );
+      }
 
       Alert.alert('✅ Report Submitted', 'Report is pending admin review and will appear on the map once approved.');
       setAddress(''); setCoord(null); setDescription('');
-      setSeverity(1); setReportType('FLOODED_ROAD'); setImages([]);
+      setSeverity(1); setReportType('FLOODED_ROAD');
     } catch (err: any) {
-      Alert.alert('Submission Failed', err.message || 'Something went wrong. Please try again.');
+      Alert.alert('Submission Failed',
+        err?.name === 'AbortError' ? 'The server took too long to respond. Check your connection and try again.'
+        : err?.message || 'Something went wrong. Please try again.');
     } finally {
+      clearTimeout(timer);
       setLoading(false);
     }
   };
@@ -203,16 +213,6 @@ export default function FloodReportScreen() {
               <Text style={s.charCount}>{description.length} chars</Text>
             </View>
           </BlurView>
-
-          {/* ══ PHOTO ══ */}
-          <View style={[s.sectionHeader, { justifyContent: 'space-between' }]}>
-            <View style={{ flexDirection: 'row', alignItems: 'center', gap: 8 }}>
-              <View style={s.sectionDot} />
-              <Text style={s.sectionLabel}>PHOTO EVIDENCE</Text>
-            </View>
-            <Text style={s.optTag}>OPTIONAL</Text>
-          </View>
-          <PhotoPicker images={images} onChange={setImages} />
 
           {/* ══ SUBMIT ══ */}
           <TouchableOpacity

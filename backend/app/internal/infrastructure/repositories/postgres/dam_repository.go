@@ -9,6 +9,7 @@ import (
 	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgxpool"
 	"github.com/logicbuilders/flood-evacuation-backend/internal/domain"
+	"github.com/logicbuilders/flood-evacuation-backend/internal/infrastructure/repositories"
 )
 
 // PostgresDamRepository implements repositories.DamRepository using the
@@ -76,8 +77,8 @@ func (r *PostgresDamRepository) GetByID(id uuid.UUID) (*domain.DamStation, error
 	query := fmt.Sprintf(`SELECT %s FROM flood_system.dam_stations WHERE station_id = $1`, damSelectColumns)
 	d, err := scanDam(r.pool.QueryRow(context.Background(), query, id))
 	if err != nil {
-		if err == pgx.ErrNoRows {
-			return nil, fmt.Errorf("dam station not found: %s", id)
+		if errors.Is(err, pgx.ErrNoRows) {
+			return nil, fmt.Errorf("dam station %s: %w", id, repositories.ErrNotFound)
 		}
 		return nil, fmt.Errorf("failed to fetch dam station: %w", err)
 	}
@@ -126,7 +127,7 @@ func (r *PostgresDamRepository) Update(dam *domain.DamStation) error {
 		return fmt.Errorf("failed to update dam station: %w", err)
 	}
 	if tag.RowsAffected() == 0 {
-		return errors.New("dam station not found")
+		return fmt.Errorf("dam station %s: %w", dam.ID, repositories.ErrNotFound)
 	}
 	return nil
 }
@@ -142,7 +143,7 @@ func (r *PostgresDamRepository) SetDownstreamAlert(id uuid.UUID, radiusKM float6
 		return fmt.Errorf("failed to set downstream alert: %w", err)
 	}
 	if tag.RowsAffected() == 0 {
-		return errors.New("dam station not found")
+		return fmt.Errorf("dam station %s: %w", id, repositories.ErrNotFound)
 	}
 	return nil
 }
@@ -158,7 +159,7 @@ func (r *PostgresDamRepository) ClearDownstreamAlert(id uuid.UUID) error {
 		return fmt.Errorf("failed to clear downstream alert: %w", err)
 	}
 	if tag.RowsAffected() == 0 {
-		return errors.New("dam station not found")
+		return fmt.Errorf("dam station %s: %w", id, repositories.ErrNotFound)
 	}
 	return nil
 }

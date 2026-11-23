@@ -39,6 +39,10 @@ export type RouteOption = {
   zonesHit: string[];
   detoured: boolean;
   color: string;
+  /** True when no fully open route exists and this one uses closed roads. */
+  crossesBlocked?: boolean;
+  /** Message from the backend to show alongside the route. */
+  warning?: string;
 };
 
 // ─── Design tokens ────────────────────────────────────────────────────────────
@@ -67,7 +71,6 @@ export const C = {
 // ─── App constants ────────────────────────────────────────────────────────────
 
 export const REFRESH_INTERVAL  = 60;
-export const DETOUR_OFFSET_DEG = 0.008;
 export const PROXIMITY_M       = 200;
 export const TOP = Platform.OS === 'ios' ? 54 : 38;
 
@@ -108,31 +111,6 @@ export const SEVERITY_ALERT: Record<string, { title: string; message: string; ic
   WARNING: { title: '🚨 Flood Warning',        message: 'Flooding expected. Avoid flood-prone areas and move to higher ground.', icon: '🚨', bg: '#fff3e0', tc: '#b34a00' },
   EXTREME: { title: '🆘 EXTREME FLOOD ALERT', message: 'Life-threatening flooding. EVACUATE IMMEDIATELY. Do not drive through floodwaters.', icon: '🆘', bg: '#fce8e6', tc: '#b31412' },
 };
-
-// ─── Mock fallback data ───────────────────────────────────────────────────────
-
-export const MOCK_ZONES: FloodZone[] = [
-  { id: 'z1', gauge_id: 'LK_KELANI_001', severity: 'WARNING',
-    boundary: { coordinates: [
-      { latitude: 7.2870, longitude: 80.6370 }, { latitude: 7.3050, longitude: 80.6370 },
-      { latitude: 7.3050, longitude: 80.6550 }, { latitude: 7.2870, longitude: 80.6550 },
-      { latitude: 7.2870, longitude: 80.6370 },
-    ]}},
-  { id: 'z2', gauge_id: 'LK_KALU_002', severity: 'EXTREME',
-    boundary: { coordinates: [
-      { latitude: 6.9200, longitude: 79.8600 }, { latitude: 6.9380, longitude: 79.8600 },
-      { latitude: 6.9380, longitude: 79.8780 }, { latitude: 6.9200, longitude: 79.8780 },
-      { latitude: 6.9200, longitude: 79.8600 },
-    ]}},
-  { id: 'z3', gauge_id: 'LK_MAHA_003', severity: 'WATCH',
-    boundary: { coordinates: [
-      { latitude: 7.4800, longitude: 80.3600 }, { latitude: 7.4980, longitude: 80.3600 },
-      { latitude: 7.4980, longitude: 80.3780 }, { latitude: 7.4800, longitude: 80.3780 },
-      { latitude: 7.4800, longitude: 80.3600 },
-    ]}},
-];
-
-export const MOCK_REPORTS: HazardReport[] = [];
 
 // Required by Expo Router
 export default {};

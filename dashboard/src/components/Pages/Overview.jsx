@@ -1,15 +1,12 @@
 import React, { useEffect, useState } from 'react';
 import { IconWarning } from '../UI/Icons';
 import { useAuth } from '../../context/AuthContext';
-import { BASE_URL } from '../../config';
 import styles from './Overview.module.css';
 
-// No backend source exists yet for shelters/reroute tracking — left static
-// until those features exist.
-const DAMS = [
-  { name: 'Inginiyagala Reservoir', level: '87.4%', dot: 'warn' },
-  { name: 'Namal Oya Dam', level: '54.1%', dot: 'safe' },
-];
+const damDot = (dam) => {
+  if (dam.downstream_alert) return 'crit';
+  return dam.risk_ratio >= 0.85 ? 'warn' : 'safe';
+};
 
 const sevClass = (n) => (n >= 4 ? 'crit' : n === 3 ? 'warn' : 'watch');
 const zoneDot = (severity) => (severity === 'EXTREME' ? 'crit' : severity === 'WARNING' ? 'warn' : 'watch');
@@ -26,9 +23,11 @@ const timeAgo = (isoString) => {
 };
 
 export const Overview = ({ onTabChange }) => {
-  const { token } = useAuth();
+  const { api } = useAuth();
   const [pendingReports, setPendingReports] = useState([]);
   const [zones, setZones] = useState([]);
+  const [dams, setDams] = useState([]);
+  const [loadError, setLoadError] = useState(false);
   const [lastSynced, setLastSynced] = useState(null);
 
   useEffect(() => {
@@ -36,25 +35,27 @@ export const Overview = ({ onTabChange }) => {
 
     const load = async () => {
       try {
-        const [reportsRes, zonesRes] = await Promise.all([
-          fetch(`${BASE_URL}/api/v1/admin/reports/pending`, { headers: { Authorization: `Bearer ${token}` } }),
-          fetch(`${BASE_URL}/api/v1/flood-zones`),
+        const [pending, zoneList, damList] = await Promise.all([
+          api.getPendingReports(),
+          api.getFloodZones(),
+          api.getDams(),
         ]);
-        const reportsData = await reportsRes.json();
-        const zonesData = await zonesRes.json();
         if (cancelled) return;
-        if (reportsData.success) setPendingReports(reportsData.data.reports || []);
-        if (zonesData.success) setZones(zonesData.data.zones || []);
+        setPendingReports(pending);
+        setZones(zoneList);
+        setDams(damList);
+        setLoadError(false);
         setLastSynced(new Date());
-      } catch {
-        // leave previous state on failure
+      } catch (err) {
+        // keep the previous numbers, but say they may be out of date
+        if (!cancelled && err.status !== 401) setLoadError(true);
       }
     };
 
     load();
     const interval = setInterval(load, 30000);
     return () => { cancelled = true; clearInterval(interval); };
-  }, [token]);
+  }, [api]);
 
   const worstZone = zones.find((z) => z.severity === 'EXTREME') || zones.find((z) => z.severity === 'WARNING');
   const extremeCount = zones.filter((z) => z.severity === 'EXTREME').length;
@@ -68,15 +69,20 @@ export const Overview = ({ onTabChange }) => {
       label: 'Pending Reports', value: pendingReports.length, stripe: pendingReports.length ? 'warn' : 'neutral',
       sub: 'awaiting review',
     },
-    { label: 'Shelters Open', value: 6, stripe: 'safe', sub: 'of 9 registered' },
-    { label: 'Routes Rerouted', value: 3, stripe: 'neutral', sub: 'past 24h' },
+    {
+      label: 'Dams Under Alert', value: dams.filter((d) => d.downstream_alert).length,
+      stripe: dams.some((d) => d.downstream_alert) ? 'crit' : 'neutral', sub: 'downstream risk marked',
+    },
+    { label: 'Dams Monitored', value: dams.length, stripe: 'safe', sub: 'stations' },
   ];
 
   return (
     <div className={styles.overview}>
       <div className={styles.pageHeading}>
         <h1>Situational Overview</h1>
-        <span className={styles.updated}>{lastSynced ? `Last synced ${lastSynced.toLocaleTimeString()}` : 'Syncing…'}</span>
+        <span className={styles.updated}>
+          {loadError ? 'Server unreachable — figures may be out of date' : lastSynced ? `Last synced ${lastSynced.toLocaleTimeString()}` : 'Syncing…'}
+        </span>
       </div>
 
       {worstZone ? (
@@ -166,13 +172,17 @@ export const Overview = ({ onTabChange }) => {
               <button className={styles.link} onClick={() => onTabChange('dams')}>Details →</button>
             </div>
             <div className={styles.statusList}>
-              {DAMS.map((d) => (
-                <div key={d.name} className={styles.statusRow}>
-                  <div className={`${styles.statusDot} ${styles[d.dot]}`}></div>
-                  <div className={styles.statusName}>{d.name}</div>
-                  <div className={styles.statusMeta}>{d.level}</div>
-                </div>
-              ))}
+              {dams.length === 0 ? (
+                <div className={styles.emptyState}>No dam stations registered.</div>
+              ) : (
+                dams.map((d) => (
+                  <div key={d.id} className={styles.statusRow}>
+                    <div className={`${styles.statusDot} ${styles[damDot(d)]}`}></div>
+                    <div className={styles.statusName}>{d.name}</div>
+                    <div className={styles.statusMeta}>{d.downstream_alert ? 'ALERT' : `${Math.round((d.risk_ratio || 0) * 100)}%`}</div>
+                  </div>
+                ))
+              )}
             </div>
           </div>
         </div>

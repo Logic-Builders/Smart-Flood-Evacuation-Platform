@@ -8,6 +8,7 @@
 package floodhub
 
 import (
+	"context"
 	"log"
 	"time"
 
@@ -49,16 +50,21 @@ func NewPoller(adapter *external.GoogleFloodAdapter, zoneService *floodzones.Flo
 	}
 }
 
-// Run blocks, polling on a ticker until the process exits. Call it in its
-// own goroutine (go poller.Run()) — it never returns and never panics the
-// caller (each cycle is recovered individually).
-func (p *Poller) Run() {
+// Run blocks, polling on a ticker until ctx is cancelled. Call it in its own
+// goroutine (go poller.Run(ctx)) — it never panics the caller (each cycle is
+// recovered individually).
+func (p *Poller) Run(ctx context.Context) {
 	log.Printf("[floodhub] poller starting — %d watch point(s), every %s", len(p.watchPoints), p.pollInterval)
 	p.pollOnce()
 	ticker := time.NewTicker(p.pollInterval)
 	defer ticker.Stop()
-	for range ticker.C {
-		p.pollOnce()
+	for {
+		select {
+		case <-ctx.Done():
+			return
+		case <-ticker.C:
+			p.pollOnce()
+		}
 	}
 }
 
@@ -80,35 +86,13 @@ func (p *Poller) pollWatchPoint(wp WatchPoint) {
 		return
 	}
 
-	severity := domain.FloodSeverity(status)
-	hasActiveZone := p.zoneService.HasActiveZoneForGauge(wp.GaugeID)
-
-	switch severity {
-	case domain.SeverityWarning, domain.SeverityExtreme:
-		if hasActiveZone {
-			return // already have a zone for this gauge; not updating severity in-place yet
-		}
-		zone, blocked, err := p.zoneService.CreateAutoZone(
-			wp.Label+" (auto)", severity, wp.Lat, wp.Lng, wp.RadiusKM, wp.GaugeID,
-		)
-		if err != nil {
-			log.Printf("[floodhub] %s: failed to auto-create zone: %v", wp.GaugeID, err)
-			return
-		}
-		log.Printf("[floodhub] %s: auto-created %s zone %s (%d road(s) blocked)", wp.GaugeID, severity, zone.ID, blocked)
-
-	case domain.SeverityNormal, domain.SeverityWatch:
-		if !hasActiveZone {
-			return
-		}
-		reopened, err := p.zoneService.DeactivateZoneByGauge(wp.GaugeID)
-		if err != nil {
-			log.Printf("[floodhub] %s: failed to auto-clear zone: %v", wp.GaugeID, err)
-			return
-		}
-		log.Printf("[floodhub] %s: gauge back to %s, auto-cleared zone (%d road(s) reopened)", wp.GaugeID, severity, reopened)
-
-	default:
-		log.Printf("[floodhub] %s: unrecognized gauge status %q, skipping", wp.GaugeID, status)
+	// SyncGauge creates, updates in place or clears the gauge's zone as needed.
+	// If the database is unreachable it returns an error and does nothing, so a
+	// database blip can neither duplicate a zone nor wrongly clear one.
+	action, changed, err := p.zoneService.SyncGauge(wp.GaugeID, wp.Label, domain.FloodSeverity(status), wp.Lat, wp.Lng, wp.RadiusKM)
+	if err != nil {
+		log.Printf("[floodhub] %s: status %q not applied: %v", wp.GaugeID, status, err)
+		return
 	}
+	log.Printf("[floodhub] %s: status %s: %s (%d road(s) changed)", wp.GaugeID, status, action, changed)
 }

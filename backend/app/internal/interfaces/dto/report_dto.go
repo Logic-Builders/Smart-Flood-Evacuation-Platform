@@ -1,22 +1,24 @@
 package dto
 
-//Frontend sends SubmitReportRequest
+// Frontend sends SubmitReportRequest
 type SubmitReportRequest struct {
-	Latitude    float64 `json:"latitude" binding:"required"`
-	Longitude   float64 `json:"longitude" binding:"required"`
-	ReportType  string  `json:"report_type" binding:"required"`
-	Severity    int     `json:"severity" binding:"required"`
-	Description string  `json:"description"`
+	Latitude    *float64 `json:"latitude" binding:"required"`
+	Longitude   *float64 `json:"longitude" binding:"required"`
+	ReportType  string   `json:"report_type" binding:"required"`
+	Severity    int      `json:"severity" binding:"required"`
+	Description string   `json:"description"`
 }
 
+// RouteRequest uses pointers so a coordinate of exactly 0 is accepted while a
+// missing field is still detected.
 type RouteRequest struct {
-	StartLat float64 `json:"start_lat" binding:"required"`
-	StartLng float64 `json:"start_lng" binding:"required"`
-	EndLat   float64 `json:"end_lat" binding:"required"`
-	EndLng   float64 `json:"end_lng" binding:"required"`
+	StartLat *float64 `json:"start_lat"`
+	StartLng *float64 `json:"start_lng"`
+	EndLat   *float64 `json:"end_lat"`
+	EndLng   *float64 `json:"end_lng"`
 }
 
-//Backend sends ReportResponse back
+// Backend sends ReportResponse back
 type ReportResponse struct {
 	ID          string      `json:"id"`
 	ReportType  string      `json:"report_type"`

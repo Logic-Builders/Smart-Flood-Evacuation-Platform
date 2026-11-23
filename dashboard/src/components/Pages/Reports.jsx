@@ -1,32 +1,27 @@
 import React from 'react';
 import { useToast } from '../../context/ToastContext';
 import { useAuth } from '../../context/AuthContext';
-import { BASE_URL } from '../../config';
 import styles from './Reports.module.css';
 
 const sevClass = (n) => (n >= 4 ? 'crit' : n === 3 ? 'warn' : 'watch');
 
 export const Reports = () => {
   const { showToast } = useToast();
-  const { token } = useAuth();
+  const { api } = useAuth();
   const [reports, setReports] = React.useState([]);
   const [loading, setLoading] = React.useState(true);
 
   React.useEffect(() => {
     fetchReports();
+    // Load once on mount; fetchReports is recreated each render.
+    // eslint-disable-next-line react-hooks/exhaustive-deps
   }, []);
 
   const fetchReports = async () => {
     try {
-      const res = await fetch(`${BASE_URL}/api/v1/admin/reports/pending`, {
-        headers: { 'Authorization': `Bearer ${token}` }
-      });
-      const data = await res.json();
-      if (data.success) {
-        setReports(data.data.reports || []);
-      }
+      setReports(await api.getPendingReports());
     } catch (err) {
-      showToast('Failed to load reports', 'var(--crit)');
+      if (err.status !== 401) showToast(err.message || 'Failed to load reports', 'var(--crit)');
     } finally {
       setLoading(false);
     }
@@ -34,19 +29,18 @@ export const Reports = () => {
 
   const handleReport = async (action, id) => {
     try {
-      const res = await fetch(`${BASE_URL}/api/v1/admin/reports/${id}/${action}`, {
-        method: 'PATCH',
-        headers: { 'Authorization': `Bearer ${token}` }
-      });
-      if (res.ok) {
-        setReports((prev) => prev.filter((r) => r.id !== id));
-        showToast(
-          action === 'approve' ? `Report ${id} approved` : `Report ${id} rejected`,
-          action === 'approve' ? 'var(--safe)' : 'var(--crit)'
-        );
-      }
+      await (action === 'approve' ? api.approveReport(id) : api.rejectReport(id));
+      setReports((prev) => prev.filter((r) => r.id !== id));
+      showToast(
+        action === 'approve' ? 'Report approved' : 'Report rejected',
+        action === 'approve' ? 'var(--safe)' : 'var(--crit)'
+      );
     } catch (err) {
-      showToast('Action failed', 'var(--crit)');
+      // 409 means someone else already handled this report: drop it from the list.
+      if (err.status === 409 || err.status === 404) {
+        setReports((prev) => prev.filter((r) => r.id !== id));
+      }
+      if (err.status !== 401) showToast(err.message || 'Action failed', 'var(--crit)');
     }
   };
 

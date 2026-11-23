@@ -1,18 +1,20 @@
-# Build React dashboard (Create React App)
+# Build the React dashboard (Vite)
 FROM node:20-alpine AS build
 
 WORKDIR /app
 
 COPY package.json package-lock.json* ./
-RUN npm ci
+# The lockfile is written by npm 11; node:20 ships npm 10, which rejects it as out of sync.
+RUN npm install -g npm@11 && npm ci
 
+COPY index.html vite.config.js ./
 COPY public ./public
 COPY src ./src
 
-# Empty = same-origin requests via nginx proxy (see config.js: ?? not ||,
+# Empty = same-origin requests via nginx proxy (see src/config.js: ?? not ||,
 # so this deliberately-empty value isn't overridden by its localhost fallback)
-ARG REACT_APP_API_URL=
-ENV REACT_APP_API_URL=$REACT_APP_API_URL
+ARG VITE_API_URL=
+ENV VITE_API_URL=$VITE_API_URL
 
 RUN npm run build
 

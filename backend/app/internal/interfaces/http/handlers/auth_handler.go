@@ -1,6 +1,8 @@
 package handlers
 
 import (
+	"crypto/subtle"
+	"fmt"
 	"net/http"
 
 	"github.com/gin-gonic/gin"
@@ -12,45 +14,51 @@ import (
 
 type AuthHandler struct {
 	adminUsername     string
-	adminPasswordHash string
+	adminPasswordHash []byte
 	adminID           string
 }
 
-func NewAuthHandler(cfg *config.Config) *AuthHandler {
-	hash, _ := bcrypt.GenerateFromPassword([]byte(cfg.AdminPassword), bcrypt.DefaultCost)
+// NewAuthHandler hashes the configured admin password once at startup. It
+// fails (rather than silently locking everyone out) if hashing is impossible,
+// for example for a password longer than bcrypt's 72-byte limit.
+func NewAuthHandler(cfg *config.Config) (*AuthHandler, error) {
+	hash, err := bcrypt.GenerateFromPassword([]byte(cfg.AdminPassword), bcrypt.DefaultCost)
+	if err != nil {
+		return nil, fmt.Errorf("ADMIN_PASSWORD cannot be used (bcrypt allows at most 72 bytes): %w", err)
+	}
 	return &AuthHandler{
 		adminUsername:     cfg.AdminUsername,
-		adminPasswordHash: string(hash),
+		adminPasswordHash: hash,
 		adminID:           "admin-001",
-	}
+	}, nil
 }
 
 func (h *AuthHandler) Login(c *gin.Context) {
 	var req dto.LoginRequest
 	if err := c.ShouldBindJSON(&req); err != nil {
-		c.JSON(http.StatusBadRequest, gin.H{"error": "username and password required"})
+		respondError(c, http.StatusBadRequest, "username and password required")
 		return
 	}
 
-	if req.Username != h.adminUsername {
-		c.JSON(http.StatusUnauthorized, gin.H{"error": "Invalid credentials"})
-		return
-	}
-
-	err := bcrypt.CompareHashAndPassword([]byte(h.adminPasswordHash), []byte(req.Password))
-	if err != nil {
-		c.JSON(http.StatusUnauthorized, gin.H{"error": "invalid credentials"})
+	// Always run the password comparison, and give the same answer for a wrong
+	// username and a wrong password, so neither the message nor the response
+	// time reveals whether the username exists.
+	userOK := subtle.ConstantTimeCompare([]byte(req.Username), []byte(h.adminUsername)) == 1
+	passOK := bcrypt.CompareHashAndPassword(h.adminPasswordHash, []byte(req.Password)) == nil
+	if !userOK || !passOK {
+		respondError(c, http.StatusUnauthorized, "invalid credentials")
 		return
 	}
 
 	token, err := jwtutil.GenerateToken(h.adminID, "ADMIN")
 	if err != nil {
-		c.JSON(http.StatusInternalServerError, gin.H{"error": "could not generate token"})
+		respondInternal(c, "could not generate token", err)
 		return
 	}
 
 	c.JSON(http.StatusOK, dto.LoginResponse{
-		Token: token,
-		Role:  "ADMIN",
+		Success: true,
+		Token:   token,
+		Role:    "ADMIN",
 	})
 }

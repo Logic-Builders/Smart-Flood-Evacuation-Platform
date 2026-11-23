@@ -5,7 +5,10 @@ type LoginRequest struct {
 	Password string `json:"password" binding:"required"`
 }
 
+// LoginResponse keeps the original top-level {token, role} shape that the
+// clients read, with "success" added so it matches every other response.
 type LoginResponse struct {
-	Token string `json:"token"`
-	Role  string `json:"role"`
+	Success bool   `json:"success"`
+	Token   string `json:"token"`
+	Role    string `json:"role"`
 }

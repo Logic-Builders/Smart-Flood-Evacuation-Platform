@@ -1,0 +1,6 @@
+*.exe
+.env
+.env.*
+*.md
+*.txt
+package-lock.json

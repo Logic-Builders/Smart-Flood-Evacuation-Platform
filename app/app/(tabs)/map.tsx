@@ -17,12 +17,11 @@ import {
   ZONE_FILL, ZONE_STROKE, ZONE_LABEL,
   ZONE_BADGE_BG, ZONE_BADGE_TEXT,
   SEGMENT_COLOR, HAZARD_ICON, HAZARD_LABEL, HAZARD_COLOR,
-  MOCK_ZONES, MOCK_REPORTS,
 } from '../constants/mapConstants';
 import type { Coord, FloodZone, HazardReport, NavStep, RouteOption, RouteSegment } from '../constants/mapConstants';
 import {
   abortAfter, pointInPolygon, distM, buildInstruction,
-  buildSafeRoute, fmtDist, fmtTime, colorSegments,
+  buildSafeRoute, fmtDist, fmtTime, geocodeText,
 } from '../utils/mapHelpers';
 
 export default function MapScreen() {
@@ -51,6 +50,7 @@ export default function MapScreen() {
   const [legendOpen,       setLegendOpen]       = useState(false);
   const [alertZone,        setAlertZone]        = useState<FloodZone | null>(null);
   const [refreshCountdown, setRefreshCountdown] = useState(REFRESH_INTERVAL);
+  const [dataStale,        setDataStale]        = useState(false);
 
   const mapRef       = useRef<MapView>(null);
   const navRef       = useRef(false);
@@ -60,6 +60,10 @@ export default function MapScreen() {
   const zonesRef     = useRef<FloodZone[]>([]);
   const hazardsRef   = useRef<HazardReport[]>([]);
   const rerouteGuard = useRef(false);
+  const voiceRef     = useRef(true);
+  const locSub       = useRef<Location.LocationSubscription | null>(null);
+  const alertedZone  = useRef<string | null>(null);
+  const startFromGps = useRef<string | null>(null);
 
   const [region, setRegion] = useState({
     latitude: 7.8731, longitude: 80.7718,
@@ -73,17 +77,28 @@ export default function MapScreen() {
 
   useEffect(() => { zonesRef.current   = floodZones;   }, [floodZones]);
   useEffect(() => { hazardsRef.current = hazardReports; }, [hazardReports]);
-  useEffect(() => { bootLocation(); loadFloodZones(); loadHazardReports(); }, []);
+  useEffect(() => { voiceRef.current = voiceOn; }, [voiceOn]);
 
   useEffect(() => {
-    const t = setInterval(() => {
-      setRefreshCountdown(p => {
-        if (p <= 1) { loadFloodZones(); loadHazardReports(); return REFRESH_INTERVAL; }
-        return p - 1;
-      });
-    }, 1000);
-    return () => clearInterval(t);
+    bootLocation(); loadFloodZones(); loadHazardReports();
+    return () => { locSub.current?.remove(); locSub.current = null; };
   }, []);
+
+  // The countdown display and the real refresh are separate timers so the
+  // network calls never run inside a state updater (React may run those twice).
+  useEffect(() => {
+    const tick    = setInterval(() => setRefreshCountdown(p => (p <= 1 ? REFRESH_INTERVAL : p - 1)), 1000);
+    const refresh = setInterval(() => { loadFloodZones(); loadHazardReports(); }, REFRESH_INTERVAL * 1000);
+    return () => { clearInterval(tick); clearInterval(refresh); };
+  }, []);
+
+  // Warn the user once per zone when they are standing inside a flood zone.
+  useEffect(() => {
+    if (!userCoord) return;
+    const hit = floodZones.find(z => z.severity !== 'NORMAL' && pointInPolygon(userCoord, z.boundary.coordinates));
+    if (hit && alertedZone.current !== hit.id) { alertedZone.current = hit.id; setAlertZone(hit); }
+    if (!hit) alertedZone.current = null;
+  }, [floodZones, userCoord]);
 
   useEffect(() => {
     Animated.spring(sheetY, { toValue: activeOption && !showAlts ? 0 : 500, useNativeDriver: true, tension: 68, friction: 11 }).start();
@@ -106,6 +121,7 @@ export default function MapScreen() {
   // ── Location ──────────────────────────────────────────────────────────────
 
   const bootLocation = async () => {
+   try {
     const { status } = await Location.requestForegroundPermissionsAsync();
     if (status !== 'granted') { Alert.alert('Permission needed', 'Enable location for safe routing.'); return; }
     const initial = await Location.getCurrentPositionAsync({ accuracy: Location.Accuracy.Balanced });
@@ -113,7 +129,7 @@ export default function MapScreen() {
     setUserCoord(c);
     setRegion({ ...c, latitudeDelta: 0.08, longitudeDelta: 0.08 });
 
-    Location.watchPositionAsync({ accuracy: Location.Accuracy.High, timeInterval: 2000, distanceInterval: 8 }, async loc => {
+    locSub.current = await Location.watchPositionAsync({ accuracy: Location.Accuracy.High, timeInterval: 2000, distanceInterval: 8 }, async loc => {
       const coord: Coord = { latitude: loc.coords.latitude, longitude: loc.coords.longitude };
       setUserCoord(coord);
       if (!navRef.current) return;
@@ -129,7 +145,7 @@ export default function MapScreen() {
         if (distM(coord, nxt) < 50 && i < prev.length - 1) {
           const ni = i + 1;
           stepRef.current = ni; setStepIdx(ni);
-          if (voiceOn && spokenStep.current !== ni) {
+          if (voiceRef.current && spokenStep.current !== ni) {
             spokenStep.current = ni;
             const instr = buildInstruction(prev[ni]);
             if (instr) Speech.speak(instr, { language: 'en', rate: 0.9, pitch: 1.0 });
@@ -144,93 +160,105 @@ export default function MapScreen() {
       });
 
       if (rerouteGuard.current || !endCoordRef.current) return;
-      const zones   = zonesRef.current;
-      const hazards = hazardsRef.current;
+      const zones = zonesRef.current;
       const inFlood = zones.some(z => z.severity !== 'NORMAL' && pointInPolygon(coord, z.boundary.coordinates));
       if (inFlood) {
         rerouteGuard.current = true;
         setRerouting(true);
-        if (voiceOn) Speech.speak('Flood zone detected. Rerouting to a safer path.', { language: 'en' });
+        if (voiceRef.current) Speech.speak('Flood zone detected. Rerouting to a safer path.', { language: 'en' });
         try {
-          const { safest } = await buildSafeRoute(coord, endCoordRef.current, zones, hazards);
+          const { safest } = await buildSafeRoute(coord, endCoordRef.current, zones);
           setActiveOption(safest); setSteps(safest.steps); setStepIdx(0);
           stepRef.current = 0; spokenStep.current = -1;
           mapRef.current?.fitToCoordinates(safest.coords, { edgePadding: { top: 160, right: 40, bottom: 380, left: 40 }, animated: true });
-        } catch (_) { Alert.alert('Reroute failed', 'Could not find a safe alternative route.'); }
+        } catch (e: any) { Alert.alert('Reroute failed', e?.message ?? 'Could not find a safe alternative route.'); }
         setRerouting(false);
         setTimeout(() => { rerouteGuard.current = false; }, 30_000);
       }
     });
+   } catch (err) {
+     console.warn('[bootLocation] failed', err);
+     Alert.alert('Location unavailable', 'Could not read your location. Check that location services are turned on.');
+   }
   };
 
   // ── API calls ─────────────────────────────────────────────────────────────
 
   const loadFloodZones = async () => {
     try {
-      const res  = await fetch(`${BASE_URL}/api/v1/flood-zones`, { signal: abortAfter(5000), headers: { 'bypass-tunnel-reminder': 'true' } });
+      const res  = await fetch(`${BASE_URL}/api/v1/flood-zones`, { signal: abortAfter(8000) });
       const json = await res.json();
-      if (json.success && json.data?.zones?.length) { setFloodZones(json.data.zones); setRefreshCountdown(REFRESH_INTERVAL); return; }
-      console.warn('[loadFloodZones] unexpected response', BASE_URL, json);
+      if (!res.ok || !json.success || !Array.isArray(json.data?.zones)) throw new Error(json?.error ?? `HTTP ${res.status}`);
+      // An empty list is valid and normal: it means there are no active flood zones.
+      setFloodZones(json.data.zones);
+      setDataStale(false);
     } catch (err) {
-      console.warn('[loadFloodZones] fetch failed', BASE_URL, err);
+      // Keep the last data received instead of inventing any, and say it may be outdated.
+      console.warn('[loadFloodZones] failed', err);
+      setDataStale(true);
     }
-    setFloodZones(MOCK_ZONES); setRefreshCountdown(REFRESH_INTERVAL);
+    setRefreshCountdown(REFRESH_INTERVAL);
   };
 
   const loadHazardReports = async () => {
     try {
-      const res  = await fetch(`${BASE_URL}/api/v1/reports/active`, { signal: abortAfter(5000), headers: { 'bypass-tunnel-reminder': 'true' } });
+      const res  = await fetch(`${BASE_URL}/api/v1/reports/active`, { signal: abortAfter(8000) });
       const json = await res.json();
-      if (json.success && json.data?.reports?.length) { setHazardReports(json.data.reports); return; }
-      console.warn('[loadHazardReports] unexpected response', BASE_URL, json);
+      if (!res.ok || !json.success || !Array.isArray(json.data?.reports)) throw new Error(json?.error ?? `HTTP ${res.status}`);
+      setHazardReports(json.data.reports);
     } catch (err) {
-      console.warn('[loadHazardReports] fetch failed', BASE_URL, err);
+      console.warn('[loadHazardReports] failed', err);
+      setDataStale(true);
     }
-    setHazardReports(MOCK_REPORTS);
   };
 
   // ── Use my location ───────────────────────────────────────────────────────
 
   const handleUseMyLocation = useCallback(async () => {
     if (!userCoord) { Alert.alert('Location unavailable', 'Waiting for GPS signal.'); return; }
+    let text = `${userCoord.latitude.toFixed(5)}, ${userCoord.longitude.toFixed(5)}`;
     try {
       const results = await Location.reverseGeocodeAsync(userCoord);
       if (results.length > 0) {
         const r = results[0];
         const parts = [r.name, r.street, r.district, r.city, r.region].filter(Boolean);
-        setStartText(parts.join(', ') || `${userCoord.latitude.toFixed(5)}, ${userCoord.longitude.toFixed(5)}`);
-      } else {
-        setStartText(`${userCoord.latitude.toFixed(5)}, ${userCoord.longitude.toFixed(5)}`);
+        if (parts.length) text = parts.join(', ');
       }
-    } catch (_) {
-      setStartText(`${userCoord.latitude.toFixed(5)}, ${userCoord.longitude.toFixed(5)}`);
-    }
+    } catch (_) { /* keep the coordinates */ }
+    startFromGps.current = text;
+    setStartText(text);
   }, [userCoord]);
 
   // ── Route planning ────────────────────────────────────────────────────────
+
+  const resolvePlace = async (text: string): Promise<Coord | null> => {
+    const viaOsm = await geocodeText(text);
+    if (viaOsm) return viaOsm;
+    const arr = await Location.geocodeAsync(text);
+    return arr.length ? { latitude: arr[0].latitude, longitude: arr[0].longitude } : null;
+  };
 
   const getRoute = async () => {
     if (!startText || !endText) return Alert.alert('Incomplete', 'Enter both start and destination.');
     setLoadingRoute(true); setSearchOpen(false);
     try {
       let startC: Coord;
-      const coordMatch = startText.match(/^(-?\d+\.\d+),\s*(-?\d+\.\d+)$/);
+      const coordMatch = startText.trim().match(/^(-?\d+(?:\.\d+)?)\s*,\s*(-?\d+(?:\.\d+)?)$/);
       if (coordMatch) {
         startC = { latitude: parseFloat(coordMatch[1]), longitude: parseFloat(coordMatch[2]) };
-      } else if (userCoord && (startText.toLowerCase().includes('current') || startText.toLowerCase().includes('my location'))) {
+      } else if (userCoord && (startText === startFromGps.current || /^(current|my) location$/i.test(startText.trim()))) {
         startC = userCoord;
       } else {
-        const sArr = await Location.geocodeAsync(startText);
-        if (!sArr.length) throw new Error('Start location not found.');
-        startC = { latitude: sArr[0].latitude, longitude: sArr[0].longitude };
+        const found = await resolvePlace(startText);
+        if (!found) throw new Error('Start location not found.');
+        startC = found;
       }
-      const eArr = await Location.geocodeAsync(endText);
-      if (!eArr.length) throw new Error('Destination not found.');
-      const endC: Coord = { latitude: eArr[0].latitude, longitude: eArr[0].longitude };
+      const endC = await resolvePlace(endText);
+      if (!endC) throw new Error('Destination not found.');
 
       endCoordRef.current = endC;
-      const { safest, fastest } = await buildSafeRoute(startC, endC, floodZones, hazardReports);
-      setRouteOptions([safest, fastest]);
+      const { safest } = await buildSafeRoute(startC, endC, floodZones);
+      setRouteOptions([safest]);
       setSelectedIdx(0); setShowAlts(true); setActiveOption(safest);
       mapRef.current?.fitToCoordinates(safest.coords, { edgePadding: { top: 140, right: 40, bottom: 520, left: 40 }, animated: true });
     } catch (e: any) { Alert.alert('Route Error', e.message ?? 'Could not get route.'); }
@@ -372,8 +400,8 @@ export default function MapScreen() {
             </View>
           )}
           <View style={g.refreshChip} pointerEvents="none">
-            <View style={[g.refreshDot, { backgroundColor: refreshCountdown > 10 ? C.secondary : C.warning }]} />
-            <Text style={g.refreshTxt}>Refresh {refreshCountdown}s</Text>
+            <View style={[g.refreshDot, { backgroundColor: dataStale ? C.error : refreshCountdown > 10 ? C.secondary : C.warning }]} />
+            <Text style={g.refreshTxt}>{dataStale ? 'Server unreachable — showing last known data' : `Refresh ${refreshCountdown}s`}</Text>
           </View>
         </View>
       )}
@@ -438,24 +466,24 @@ export default function MapScreen() {
         {activeOption && !showAlts && (
           <>
             <View style={g.sheetHandle} />
-            {activeOption.detoured ? (
-              <View style={[g.statusBanner, { backgroundColor: '#dcfce7' }]}>
-                <Text style={g.statusIcon}>🛡</Text>
-                <Text style={[g.statusTxt, { color: '#137333' }]}>
-                  Flood-safe — rerouted around {routeOptions.find(o => o.tag === 'fastest')?.zonesHit.length ?? 0} zone(s)
+            {activeOption.crossesBlocked ? (
+              <View style={[g.statusBanner, { backgroundColor: '#fce8e6' }]}>
+                <Text style={g.statusIcon}>⛔</Text>
+                <Text style={[g.statusTxt, { color: '#b31412' }]}>
+                  {activeOption.warning ?? 'No fully open route exists. This route uses closed roads — follow official instructions.'}
                 </Text>
               </View>
             ) : activeOption.zonesHit.length > 0 ? (
-              <View style={[g.statusBanner, { backgroundColor: '#fce8e6' }]}>
+              <View style={[g.statusBanner, { backgroundColor: '#fff3e0' }]}>
                 <Text style={g.statusIcon}>⚠️</Text>
-                <Text style={[g.statusTxt, { color: '#b31412' }]}>
-                  Caution — passes through {activeOption.zonesHit.length} flood zone(s)
+                <Text style={[g.statusTxt, { color: '#b34a00' }]}>
+                  Caution — passes through {activeOption.zonesHit.length} flood zone(s). No safer open route was found.
                 </Text>
               </View>
             ) : (
               <View style={[g.statusBanner, { backgroundColor: '#dcfce7' }]}>
                 <Text style={g.statusIcon}>✅</Text>
-                <Text style={[g.statusTxt, { color: '#137333' }]}>Route is clear of all flood zones</Text>
+                <Text style={[g.statusTxt, { color: '#137333' }]}>Route avoids all known flood zones and reported hazards</Text>
               </View>
             )}
 

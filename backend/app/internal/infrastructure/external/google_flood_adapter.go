@@ -1,20 +1,26 @@
 package external
 
 import (
+	"context"
 	"encoding/json"
 	"fmt"
 	"net/http"
+	"net/url"
+	"time"
 )
 
 type GoogleFloodAdapter struct {
 	apiKey  string
 	baseURL string
+	client  *http.Client
 }
 
 func NewGoogleFloodAdapter(apiKey string) *GoogleFloodAdapter {
 	return &GoogleFloodAdapter{
 		apiKey:  apiKey,
 		baseURL: "https://floodhub.googleapis.com/v1",
+		// A stalled upstream must never hang the poller goroutine forever.
+		client: &http.Client{Timeout: 15 * time.Second},
 	}
 }
 
@@ -34,15 +40,33 @@ func (g *GoogleFloodAdapter) GetFloodRisk(lat, lng float64) (float64, error) {
 // "WARNING", "EXTREME") for the gauge nearest (lat, lng). Used by
 // floodhub.Poller to decide flood zone severity, not just a risk score.
 //
-// NOTE: this endpoint shape (GET /v1/gauges?lat&lng&key -> {floodStatus})
-// hasn't been verified against a real API key/response yet — double-check
-// against the actual Flood Hub API docs once a key is available.
+// NOTE: this endpoint shape (GET /v1/gauges?lat&lng -> {floodStatus}) hasn't
+// been verified against a real API key/response yet — double-check against the
+// actual Flood Hub API docs once a key is available.
+//
+// The API key is sent in a header, never in the URL, so it cannot leak through
+// request URLs that appear in error messages and logs.
 func (g *GoogleFloodAdapter) GetGaugeStatus(lat, lng float64) (string, error) {
-	url := fmt.Sprintf("%s/gauges?lat=%f&lng=%f&key=%s", g.baseURL, lat, lng, g.apiKey)
+	q := url.Values{}
+	q.Set("lat", fmt.Sprintf("%f", lat))
+	q.Set("lng", fmt.Sprintf("%f", lng))
+	endpoint := g.baseURL + "/gauges?" + q.Encode()
 
-	resp, err := http.Get(url)
+	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+	defer cancel()
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, endpoint, nil)
 	if err != nil {
-		return "", err
+		return "", fmt.Errorf("flood hub request could not be built")
+	}
+	req.Header.Set("X-Goog-Api-Key", g.apiKey)
+
+	resp, err := g.client.Do(req)
+	if err != nil {
+		// url.Error embeds the URL; report only the underlying cause.
+		if ue, ok := err.(*url.Error); ok {
+			err = ue.Err
+		}
+		return "", fmt.Errorf("flood hub request failed: %w", err)
 	}
 	defer resp.Body.Close()
 
@@ -52,7 +76,7 @@ func (g *GoogleFloodAdapter) GetGaugeStatus(lat, lng float64) (string, error) {
 
 	var result floodResponse
 	if err := json.NewDecoder(resp.Body).Decode(&result); err != nil {
-		return "", err
+		return "", fmt.Errorf("flood hub response could not be read: %w", err)
 	}
 	return result.FloodStatus, nil
 }

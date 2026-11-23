@@ -1,4 +1,4 @@
-import React from 'react';
+import React, { useEffect, useState } from 'react';
 import { View, Text, ScrollView } from 'react-native';
 import { Droplets, Bell } from 'lucide-react-native';
 import { SafeAreaView } from 'react-native-safe-area-context';
@@ -6,8 +6,35 @@ import { SafeAreaView } from 'react-native-safe-area-context';
 import AlertStrip from '../components/homepage/AlertStrip';
 import ReportFloodCard from '../components/homepage/ReportFloodCard';
 import SafeRouteCard from '../components/homepage/SafeRouteCard';
+import { BASE_URL } from '../constants/env';
+import { abortAfter } from '../utils/mapHelpers';
+import type { FloodZone } from '../constants/mapConstants';
+
+const SEVERITY_RANK: Record<string, number> = { NORMAL: 0, WATCH: 1, WARNING: 2, EXTREME: 3 };
 
 const HighContrastDashboard: React.FC = () => {
+  const [zones, setZones] = useState<FloodZone[]>([]);
+
+  useEffect(() => {
+    let alive = true;
+    const load = async () => {
+      try {
+        const res  = await fetch(`${BASE_URL}/api/v1/flood-zones`, { signal: abortAfter(8000) });
+        const json = await res.json();
+        if (alive && res.ok && json.success && Array.isArray(json.data?.zones)) setZones(json.data.zones);
+      } catch { /* keep the last known zones */ }
+    };
+    load();
+    const id = setInterval(load, 60_000);
+    return () => { alive = false; clearInterval(id); };
+  }, []);
+
+  const active = zones.filter(z => z.severity !== 'NORMAL');
+  const worst  = active.reduce<string>((w, z) => (SEVERITY_RANK[z.severity] > SEVERITY_RANK[w] ? z.severity : w), 'NORMAL');
+  const alertMessage = active.length
+    ? `${worst.charAt(0)}${worst.slice(1).toLowerCase()} flood alert — ${active.length} active zone${active.length === 1 ? '' : 's'}`
+    : null;
+
   return (
     <SafeAreaView
       edges={['left', 'right', 'bottom']}
@@ -81,7 +108,7 @@ const HighContrastDashboard: React.FC = () => {
             >
               <Bell color="white" size={20} />
             </View>
-            <View
+            {alertMessage && <View
               style={{
                 position: 'absolute',
                 top: 7,
@@ -93,12 +120,12 @@ const HighContrastDashboard: React.FC = () => {
                 borderWidth: 1.5,
                 borderColor: '#1E3A8A',
               }}
-            />
+            />}
           </View>
         </View>
 
         {/* Alert strip */}
-        <AlertStrip message="Active Flood Alert — Riverside & Valley sectors" />
+        {alertMessage && <AlertStrip message={alertMessage} />}
       </View>
 
       {/* ── Scrollable Content ── */}

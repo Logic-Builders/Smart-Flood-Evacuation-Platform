@@ -1,0 +1,16 @@
+{
+  "name": "@floodguard/api-client",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "description": "Single source of truth for the API client used by the dashboard and the web frontend. See scripts/sync-api-client.mjs.",
+  "main": "src/index.js",
+  "scripts": {
+    "test": "vitest run",
+    "sync": "node ../../scripts/sync-api-client.mjs",
+    "check": "node ../../scripts/sync-api-client.mjs --check"
+  },
+  "devDependencies": {
+    "vitest": "^3.0.0"
+  }
+}
